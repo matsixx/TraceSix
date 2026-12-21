@@ -1,3 +1,7 @@
+@rem TraceSix - global illumination for Single Player Tarkov
+@rem Copyright (C) 2026 matsix
+@rem Licensed under the GNU General Public License version 3, WITHOUT ANY WARRANTY. See LICENSE.txt.
+
 @echo off
 REM Builds TraceSixRT.dll (TraceSix's hardware ray tracing: a D3D12 device beside the game's D3D11 one) with MSVC,
 REM and copies it into the game's TraceSix folder. The trace shader's source lives in the Unity project (shader
@@ -8,6 +12,7 @@ set SCRIPT_DIR=%~dp0
 set VCVARS="C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 set DXC="C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe"
 set HLSL="F:\Unity Game Project\tarkov stuff\Assets\Volumetric clouds\GISixRT\GISixRTTrace.hlsl"
+set WIND="F:\Unity Game Project\tarkov stuff\Assets\Volumetric clouds\GISixRT\GISixRTWind.hlsl"
 set DEPLOY=F:\SPT4.1\BepInEx\plugins\TraceSix\native
 
 if not exist %VCVARS% ( echo [build] vcvars64.bat not found: adjust VCVARS. & exit /b 1 )
@@ -25,6 +30,10 @@ if errorlevel 1 ( popd & echo [build] AO shader FAILED & exit /b 1 )
 if errorlevel 1 ( popd & echo [build] reflection shader FAILED & exit /b 1 )
 %DXC% -nologo -T cs_6_5 -E CSSun -O3 -Fh build\GISixRTSun.h -Vn g_GISixRTSun %HLSL%
 if errorlevel 1 ( popd & echo [build] sun shader FAILED & exit /b 1 )
+%DXC% -nologo -T cs_6_5 -E CSSunMap -O3 -Fh build\GISixRTSunMap.h -Vn g_GISixRTSunMap %HLSL%
+if errorlevel 1 ( popd & echo [build] fog sun map shader FAILED & exit /b 1 )
+%DXC% -nologo -T cs_6_5 -E CSWind -O3 -Fh build\GISixRTWind.h -Vn g_GISixRTWind %WIND%
+if errorlevel 1 ( popd & echo [build] tree wind shader FAILED & exit /b 1 )
 
 call %VCVARS% >nul
 if errorlevel 1 ( popd & echo [build] failed to init MSVC env. & exit /b 1 )

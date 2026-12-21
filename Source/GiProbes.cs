@@ -1,3 +1,11 @@
+// TraceSix - global illumination for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -14,10 +22,11 @@ namespace TraceSix.Source
     // the setting "Light Update Rate".
     internal static class GiProbes
     {
-        // Cells per axis (the shader's GN): a setting, "Detail Reach" - 64 or 96 across, 32 high.
-        private const int NY = 32;
+        // Cells per axis (the shader's GN): settings, "Detail Reach" - 64 or 96 across - and "Detail Height" - 32 or 48 high.
+        private static int NY = 48;
         private static int NX = 96, NZ = 96;
         private static float Fade = 1f / 16f;             // 1 / the cells a volume's edge fades over (8 at 64 cells, 16 at 96)
+        private static float FadeNow => GiTest.NoHandOver ? 1000f : Fade;   // GiTest.NoHandOver: no fade, a hard switch
         private static readonly int IdGrid = Shader.PropertyToID("_GiGrid");
         // How far the camera may move before the fine VOXEL volume is rebuilt around it, as a share of its width:
         // 0.5 m cells are of use only where the voxels are 0.5 m too, so a 24 m reach needs that volume (64 m
@@ -28,15 +37,20 @@ namespace TraceSix.Source
         public static float MidSlack => NX > 64 ? 0.1f : 0.2f;
 
         // The volumes' size. Another size means other textures: everything they held is gone and they fill again.
-        public static void SetGrid(int cells)
+        public static void SetGrid(int cells, int high)
         {
-            if (cells == NX || (cells != 64 && cells != 96)) return;
+            if (cells != 64 && cells != 96) cells = NX;
+            if (high != 32 && high != 48) high = NY;
+            if (cells == NX && high == NY) return;
             NX = NZ = cells;
+            NY = high;
             Fade = cells > 64 ? 1f / 16f : 1f / 8f;
             if (_amb != null) { _amb.Release(); Object.Destroy(_amb); _amb = null; }
             if (_ambRead != null) { _ambRead.Release(); Object.Destroy(_ambRead); _ambRead = null; }
+            if (_storey != null) { _storey.Release(); Object.Destroy(_storey); _storey = null; }
             if (_aim != null) { _aim.Release(); Object.Destroy(_aim); _aim = null; }
             _aimTried = false;
+            if (_noise != null) { _noise.Release(); Object.Destroy(_noise); _noise = null; }
             DropBlend();
             foreach (Grid g in _g)
             {
@@ -46,18 +60,26 @@ namespace TraceSix.Source
             }
             if (_ray != null) { _ray.Release(); Object.Destroy(_ray); _ray = null; }
             if (_state != null) { _state.Release(); Object.Destroy(_state); _state = null; }
+            DropVis();
+            _visFailed = false;
+            DropGlass();
+            _glassFailed = false;
             DropScratch();
             _fresh = true;
         }
 
         private static void DropScratch()
         {
+            if (_rayDist != null) { _rayDist.Release(); Object.Destroy(_rayDist); _rayDist = null; }
+            if (_visFlat != null) { _visFlat.Release(); Object.Destroy(_visFlat); _visFlat = null; }
             if (_scratch != null) { _scratch.Release(); Object.Destroy(_scratch); _scratch = null; }
             if (_aimScratch != null) { _aimScratch.Release(); Object.Destroy(_aimScratch); _aimScratch = null; }
             if (_refillRT != null) { _refillRT.Release(); Object.Destroy(_refillRT); _refillRT = null; }
             for (int f = 0; f < 6; f++)
                 if (_lit[f] != null) { _lit[f].Release(); Object.Destroy(_lit[f]); _lit[f] = null; }
             if (_aimFlat != null) { _aimFlat.Release(); Object.Destroy(_aimFlat); _aimFlat = null; }
+            if (_noiseFlat != null) { _noiseFlat.Release(); Object.Destroy(_noiseFlat); _noiseFlat = null; }
+            _noiseOk = _noiseWas = false;
             if (_putRT != null) { _putRT.Release(); Object.Destroy(_putRT); _putRT = null; }
             if (_pick != null) { Object.Destroy(_pick); _pick = null; }
             if (_colTex != null) { Object.Destroy(_colTex); _colTex = null; }
@@ -68,8 +90,8 @@ namespace TraceSix.Source
 
         // The cells of a redo, listed (the shader's _GiPick): of every column of a volume one cell, at a height
         // of its own that moves on in a scrambled order, and before those the cells that have just come into
-        // reach (Track). To 0.24.42 a redo was one z layer after another: a front travelling through the world,
-        // which cells that had just come into reach had to wait for. The six facings are folded in one pass
+        // reach (Track). (One z layer after another instead is a front travelling through the world, which cells that
+        // have just come into reach have to wait for.) The six facings are folded in one pass
         // into _lit and written to their places from there (CELLPUT), as are the lobes and the blend - in place
         // of six draws and six copies a layer. A GPU that cannot write to the lobes' format: the layers, as before.
         private const int Stride = 37;                   // coprime to 64 and 96: every height of a column once a sweep
@@ -80,7 +102,6 @@ namespace TraceSix.Source
         private static RenderTexture _aimFlat, _putRT;
         private static int _pLightAll = -1, _pPut = -1, _pBlendPut = -1, _pickTurn;
         private static bool _scatterTried, _scatterOk;
-        public static bool ScatterOk => _scatterOk;          // the scattered update runs on this GPU / bundle (the cost log)
         private static bool _scatterNow;                 // this update goes by the list
         private static readonly Queue<int>[] _newCells = { new Queue<int>(), new Queue<int>(), new Queue<int>(), new Queue<int>() };
         private static readonly bool AimUavOk = SystemInfo.SupportsRandomWriteOnRenderTextureFormat(RenderTextureFormat.ARGB64);
@@ -178,7 +199,7 @@ namespace TraceSix.Source
         private static Vector4 _wake;
         private static int _wakeUntil;
         private static readonly List<Vector4> _wakeNext = new List<Vector4>();
-        // (1.0.3) a lamp's wake (switched, shot out) and not a door's: the shader starts settled cells over (_GiWakeLamp)
+        // a lamp's wake (switched, shot out) and not a door's: the shader starts settled cells over (_GiWakeLamp)
         private static bool _wakeLamp;
         private static readonly List<bool> _wakeNextLamp = new List<bool>();
         private static float _lampResetUntil;
@@ -203,11 +224,11 @@ namespace TraceSix.Source
             StartWake(w, lamp);
         }
 
-        // (1.0.0) A still lamp switched on or off for good - shot out, a light switch, the power (GiLamps): the cells
+        // A still lamp switched on or off for good - shot out, a light switch, the power (GiLamps): the cells
         // round it, as round a door, its nearest first. A settled cell keeps 95% of what it held each redo and is not
         // redone every sweep: a shot-out lamp's bounce stayed for minutes, until a door nearby was opened.
         //   How far: not just its reach - every cell that sees the floor and walls it lit holds its bounce, the whole
-        // room (his test of reach + 2 m: "still slow, a door nearby darkens it more"). From a pool of light the
+        // room (reach + 2 m is too little: the rest of it stays lit). From a pool of light the
         // reach wide, what a cell gets falls off about as (reach / distance)^2: three reaches out about a tenth of
         // what it is beside the pool; past that the cells catch up at the usual pace. At least a door's 12 m.
         // Returns what was done, for the log.
@@ -215,7 +236,7 @@ namespace TraceSix.Source
         {
             float r = Mathf.Clamp(3f * reach, 12f, MaxWake);
             var w = new Vector4(at.x, at.y, at.z, r);
-            // none of the cells reaches it (the inventory's character lights 1 km under the map, his log): nothing to do
+            // none of the cells reaches it (the inventory's character lights 1 km under the map): nothing to do
             Vector3 lo = (Vector3)_g[Levels - 1].min * CellSize[Levels - 1], hi = lo + new Vector3(NX, NY, NZ) * CellSize[Levels - 1];
             Vector3 near = Vector3.Max(lo, Vector3.Min(hi, at));
             if ((near - at).sqrMagnitude > r * r) return null;
@@ -242,8 +263,22 @@ namespace TraceSix.Source
             return within + " (waits its turn, " + _wakeNext.Count + " waiting)";
         }
 
-        // (1.0.3) How far round a switched lamp the cells are redone first: where its light lands, about twice its reach.
+        // How far round a switched lamp the cells are redone first: where its light lands, about twice its reach.
         private static float LampRush(float reach) => Mathf.Clamp(2f * reach, RushRadius, LampRushMax);
+
+        // Every cell in reach finds its light anew, as round a switched lamp (a settled cell starts over at its next
+        // redo, then holds the mean of its redos): what they all hold was learned another way. A settled cell otherwise
+        // keeps 95% a redo and is redone every other sweep - a switch took minutes to show. Every cell near a surface
+        // shoots for the wake's five sweeps of the 0.5 m volume: some seconds of several times the rays.
+        private const float RelearnRadius = 1000f;        // past the corners of the 8 m volume
+        private static bool _rtCellsWere;
+        private static void RelearnAll(Vector3 at, string why)
+        {
+            _wakeNext.Clear();
+            _wakeNextLamp.Clear();
+            StartWake(new Vector4(at.x, at.y, at.z, RelearnRadius), true);
+            Plugin.LogDetail("[TraceSix] " + why + ": every light cell relearns its light from scratch.");
+        }
 
         private static void StartWake(Vector4 w, bool lamp)
         {
@@ -272,8 +307,8 @@ namespace TraceSix.Source
         // rounds take it ~90% of the way; the rest of the 12 m follows at the pace of the sweeps.
         private const float RushRadius = 4f;
         private const int RushRounds = 6;
-        // (1.0.3, lamps - his "switched off / shot out, not updating as quick as my flashlight", voxel GI): a lamp's
-        // woken cells start over (the shader replaces a settled cell's light at its next redo instead of keeping two
+        // A lamp switched or shot out has to show in the bounce about as quickly as a flashlight does: a lamp's woken
+        // cells start over (the shader replaces a settled cell's light at its next redo instead of keeping two
         // thirds), so two rounds are enough - over the whole pool of the lamp's light, not 4 m of it - and a lamp's
         // rush may fill a whole redo's list (a door's half of it). Kept to LampRushMax: about 17 000 0.5 m cells a
         // round at 10 m, a few frames of redos.
@@ -398,13 +433,12 @@ namespace TraceSix.Source
         // The four volumes in ONE texture, stacked along Y (volume c = rows c x NY..; the six facing blocks
         // along z): the shader reads a volume by an offset instead of choosing among four textures (its
         // compile time; see LoadAmb). Along y and not z: D3D11 allows a 3D texture 2048 a side, and the
-        // facing blocks of four volumes stacked along z are 2304 deep - that failed to create and crashed the
-        // game in the driver (2026-10-10).
+        // facing blocks of four volumes stacked along z are 2304 deep - that fails to create and crashes the
+        // game in the driver.
         private static RenderTexture _amb;
         // A copy of it for the window's move (REFILL) to read: that pass writes new cells into _amb in place and
         // seeds them from the next coarser volume, and a texture cannot be read while it is written (D3D11
-        // hands the shader nothing). With one texture per volume the read was another texture; stacked, it was
-        // the same one, and in 0.24.0 every cell coming into a window started empty.
+        // hands the shader nothing: every cell coming into a window would start empty).
         private static RenderTexture _ambRead;
         private static bool _refillCopied;       // this frame's copy is made
         // What the picture reads with "Blend Neighbouring Light" on (Air Cells): _amb with each cell's light
@@ -414,6 +448,12 @@ namespace TraceSix.Source
         // once they are done. _join = which cells each cell of the slab is blended with.
         private static RenderTexture _ambS, _join;
         private static int _pJoin = -1, _pBlend = -1;
+        // Seal Far Interiors: per cell how far up and down its column runs to the first floor or ceiling, for the
+        // picture's storey test (the shader's _GiStorey / OtherStorey), measured by STATE and REFILL. NX x NY*Levels x NZ,
+        // a cell at its texel of _amb's first block; 0 = not measured.
+        private static RenderTexture _storey;
+        private static readonly bool StoreyUavOk = SystemInfo.SupportsRandomWriteOnRenderTextureFormat(RenderTextureFormat.RGHalf);
+        private static readonly int IdStorey = Shader.PropertyToID("_GiStorey"), IdStoreyOn = Shader.PropertyToID("_GiStoreyOn");
         private static bool _blendTried, _blendOk;
         private static bool _blendNow;           // this update keeps the copy
         private static bool _blendLive;          // the picture is reading it
@@ -432,6 +472,19 @@ namespace TraceSix.Source
         // redone since it came in is known by its age in _amb, and goes by the coarser cell's lobes till then.
         private static RenderTexture _aim, _aimScratch;
         private static bool _aimTried, _aimOk;
+        // "Calm Noisy Light Cells": each cell's redos' mean brightness, the variance of that mean and how many redos are in
+        // them (the shader's _GiCellNoiseVol), laid out as _aim. Written by CELLPUT, so only with the scattered updates; a cell new to its
+        // texel restarts it (its age in _amb), so nothing clears it but switching it on.
+        private static RenderTexture _noise, _noiseFlat;
+        private static RenderTargetIdentifier[] _litNoiseIds;
+        private static bool _noiseOk, _noiseWas;
+        private static readonly int IdSealFar = Shader.PropertyToID("_GiSealFar");
+        private static readonly int IdCellNoise = Shader.PropertyToID("_GiCellNoise"), IdCellNoiseVol = Shader.PropertyToID("_GiCellNoiseVol"),
+            IdLitNoise = Shader.PropertyToID("_GiLitNoise");
+        // The redo noise (relative standard error of its mean) up to which a settled cell takes the usual share of a redo,
+        // and the least part of that share a noisier one takes ((CalmNoise / noise)^2 between). Lower CalmNoise / LeastShare =
+        // calmer light where it is lit through openings, following its changes slower.
+        public static float CalmNoise = 0.35f, LeastShare = 0.25f;
         private static int _pCellAim = -1;
         private static readonly int IdCellAim = Shader.PropertyToID("_GiCellAim"), IdCellAimOn = Shader.PropertyToID("_GiCellAimOn"), IdCellRays = Shader.PropertyToID("_GiCellRays");
         private static int Base(int c) => c * NY;
@@ -449,6 +502,12 @@ namespace TraceSix.Source
         private static RenderTexture _ray, _state;
         private static Material _mat;
         private static CommandBuffer _cb;
+        // A redo over two frames (GiConfig.SplitRedo): its rays in one (the cells' states, the marks, the march), the rest in the
+        // next (their light into the cells, visibility, aim, the blended copy) - built with the first half into _cb2.
+        // _half: a first half has run, its second is due (dropped wherever the volumes start over).
+        private static CommandBuffer _cb2;
+        private static bool _half;
+        private static int _halfFrame, _halfC;
         private static int _turn;
         private static bool _fresh = true;
         private static Light _sun;
@@ -458,6 +517,129 @@ namespace TraceSix.Source
         private static readonly int IdAmb = Shader.PropertyToID("_GiAmb");
         private static readonly int IdPcMin = Shader.PropertyToID("_GiPcMin");
         private static readonly int IdRay = Shader.PropertyToID("_GiRay");
+        // "Cell Visibility" (the shader's _GiVis; VISFOLD / VISPUT): each cell's map of how far its rays went, VisK x VisK
+        // directions (octahedral) a cell: (NX x VisK) x (NY x Levels x VisK) x NZ, RGHalf (mean, mean square). Written by
+        // the scattered updates; REFILL clears the cells that come into a window. _rayDist: how far each ray of _ray went.
+        private const int VisK = 4;                      // the shader's VIS_K
+        private static RenderTexture _vis, _visFlat, _rayDist;
+        private static bool _visFailed;
+        private static int _pVisFold = -1, _pVisPut = -1;
+        private static readonly bool VisUavOk = SystemInfo.SupportsRandomWriteOnRenderTextureFormat(RenderTextureFormat.RGHalf);
+        private static readonly int IdVis = Shader.PropertyToID("_GiVis"), IdCellVis = Shader.PropertyToID("_GiCellVis"),
+            IdVisNew = Shader.PropertyToID("_GiVisNew"), IdVisPut = Shader.PropertyToID("_GiVisPut"), IdRayDist = Shader.PropertyToID("_GiRayDist");
+        internal static RenderTexture RayDist => _rayDist;   // (GiRtCells: CELLSHADE writes it with the rays)
+
+        private static void DropVis()
+        {
+            if (_vis != null) { _vis.Release(); Object.Destroy(_vis); _vis = null; }
+            if (_visFlat != null) { _visFlat.Release(); Object.Destroy(_visFlat); _visFlat = null; }
+            Shader.SetGlobalFloat(IdCellVis, 0f);
+        }
+
+        // The glass grid, while the game's window glass is on TraceSix's shader (GiGameGlassShading; GISixProbesCells.cginc's
+        // GlassStore, GISixGameGlass.cginc's GameGlassLight): what the glass needs of the light volumes, for filtered reads. The
+        // four volumes stacked along y as in _amb, each with a row more on both sides. Kept up with the cells: the listed ones
+        // after each redo (GLASSPUT), those that come into a window (REFILL). _glassOpen: how open a cell is to the sky and
+        // to the sun.
+        private static RenderTexture _glassLight, _glassWay, _glassOpen;
+        private static int _pGlass = -1, _glassWhole = -1;   // _glassWhole: the next volume to write whole (just made), -1 none
+        private static bool _glassFailed, _glassReady;   // ready: every volume written since it was made
+        internal static bool GlassReady => _glassReady;
+        private static readonly int IdGlassGrid = Shader.PropertyToID("_GiGlassGrid"), IdGlassPut = Shader.PropertyToID("_GiGlassPut"),
+            IdGlassLight = Shader.PropertyToID("_GiGlassLight"), IdGlassWay = Shader.PropertyToID("_GiGlassWay"), IdGlassOpen = Shader.PropertyToID("_GiGlassOpen");
+
+        private static RenderTexture GlassVolume(string name, RenderTextureFormat f)
+        {
+            var rt = new RenderTexture(NX, (NY + 2) * Levels, 0, f, RenderTextureReadWrite.Linear)
+            {
+                name = name, dimension = TextureDimension.Tex3D, volumeDepth = NZ, enableRandomWrite = true,
+                filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Repeat, hideFlags = HideFlags.DontSave
+            };
+            rt.Create();
+            if (!rt.IsCreated()) return rt;
+            var clear = new CommandBuffer { name = "TraceSix Glass Light Clear" };
+            clear.SetRenderTarget(new RenderTargetIdentifier(rt, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
+            clear.ClearRenderTarget(false, true, Color.clear);
+            GiGpuTimer.Run(clear);
+            clear.Release();
+            return rt;
+        }
+
+        private static void DropGlass()
+        {
+            if (_glassLight != null) { _glassLight.Release(); Object.Destroy(_glassLight); _glassLight = null; }
+            if (_glassWay != null) { _glassWay.Release(); Object.Destroy(_glassWay); _glassWay = null; }
+            if (_glassOpen != null) { _glassOpen.Release(); Object.Destroy(_glassOpen); _glassOpen = null; }
+            _glassWhole = -1;
+            _glassReady = false;
+            Shader.SetGlobalVector(IdGlassGrid, Vector4.zero);
+        }
+
+        private static void EnsureGlass()
+        {
+            bool want = GiGameGlassShading.On && _scatterOk && !_glassFailed;
+            if (!want)
+            {
+                if (_glassLight != null && !_half) DropGlass();   // (_half: a buffer still to run writes to them)
+                return;
+            }
+            if (_glassLight == null)
+            {
+                _pGlass = _mat.FindPass("GLASSPUT");
+                if (_pGlass >= 0)
+                {
+                    _glassLight = GlassVolume("TraceSix Glass Light", RenderTextureFormat.ARGBHalf);
+                    _glassWay = GlassVolume("TraceSix Glass Light Direction", RenderTextureFormat.ARGBHalf);
+                    _glassOpen = GlassVolume("TraceSix Glass Sun And Sky Openness", RenderTextureFormat.ARGB32);
+                }
+                if (_pGlass < 0 || !_glassLight.IsCreated() || !_glassWay.IsCreated() || !_glassOpen.IsCreated())
+                {
+                    Plugin.MyLog.LogWarning("[TraceSix] Game Window Glass Lit By TraceSix: the textures of its light could not be made: the glass keeps the game's light.");
+                    DropGlass();
+                    _glassFailed = true;
+                    return;
+                }
+                _glassWhole = 0;
+                Plugin.LogDetail("[TraceSix] Game Window Glass Lit By TraceSix: the light volumes for the glass ("
+                    + (20f * NX * (NY + 2) * Levels * NZ / (1024f * 1024f)).ToString("F0") + " MB).");
+            }
+            Shader.SetGlobalTexture(IdGlassLight, _glassLight);
+            Shader.SetGlobalTexture(IdGlassWay, _glassWay);
+            Shader.SetGlobalTexture(IdGlassOpen, _glassOpen);
+            Shader.SetGlobalVector(IdGlassGrid, new Vector4(_glassReady ? 1f : 0f, 0f, 0f, 0f));
+        }
+
+        private static void GlassTargets(CommandBuffer cb, int whole)
+        {
+            cb.SetGlobalVector(IdGlassPut, new Vector4(1f, 0f, whole, 0f));
+            cb.SetRandomWriteTarget(1, _glassOpen);
+            cb.SetRandomWriteTarget(5, _glassLight);
+            cb.SetRandomWriteTarget(7, _glassWay);
+        }
+
+        // After a redo's cells are in: theirs, from the volumes as the picture reads them; and one volume whole while the grid is new.
+        private static void PutGlass(CommandBuffer cb)
+        {
+            if (_glassLight == null) return;
+            cb.SetGlobalTexture(IdAmb, _blendNow ? _ambS : _amb);
+            if (_glassWhole < 0)
+            {
+                cb.SetRenderTarget(_putRT);
+                GlassTargets(cb, -1);
+            }
+            else
+            {
+                cb.SetRenderTarget(_refillRT);
+                GlassTargets(cb, _glassWhole);
+                if (++_glassWhole >= Levels)
+                {
+                    _glassWhole = -1;
+                    _glassReady = true;
+                }
+            }
+            cb.DrawProcedural(Matrix4x4.identity, _mat, _pGlass, MeshTopology.Triangles, 3);
+            cb.ClearRandomWriteTargets();
+        }
         private static readonly int IdState = Shader.PropertyToID("_GiState");
         private static readonly int IdUpdate = Shader.PropertyToID("_GiUpdate");
         private static readonly int IdNewMin = Shader.PropertyToID("_GiNewMin");
@@ -500,7 +682,8 @@ namespace TraceSix.Source
         {
             if (_mat == null) _mat = GiSkyAmbient.NewProbesMaterial();
             if (_cb == null) _cb = new CommandBuffer { name = "TraceSix Light Volumes" };
-            Shader.SetGlobalVector(IdGrid, new Vector4(NX, NY, NZ, Fade));
+            if (_cb2 == null) _cb2 = new CommandBuffer { name = "TraceSix Light Volumes: The Rest" };
+            Shader.SetGlobalVector(IdGrid, new Vector4(NX, NY, NZ, FadeNow));
             if (_ray == null) GiStartup.Note("the light volumes' working targets made");
             if (_ray == null)
             {
@@ -508,6 +691,11 @@ namespace TraceSix.Source
                     { name = "TraceSix Rays", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave };
                 _ray.Create();
                 Shader.SetGlobalTexture(IdRay, _ray);
+            }
+            if (_rayDist == null)
+            {
+                _rayDist = Flat("TraceSix Ray Lengths", NX * Slab * RayW, NY * RayH, RenderTextureFormat.RHalf);
+                Shader.SetGlobalTexture(IdRayDist, _rayDist);
             }
             if (_state == null)
             {
@@ -520,6 +708,21 @@ namespace TraceSix.Source
             {
                 _amb = Volume("TraceSix Light");
                 _fresh = true;
+                if (StoreyUavOk && _storey == null)
+                {
+                    _storey = new RenderTexture(NX, NY * Levels, 0, RenderTextureFormat.RGHalf, RenderTextureReadWrite.Linear)
+                    {
+                        name = "TraceSix Cell Storeys", dimension = TextureDimension.Tex3D, volumeDepth = NZ, enableRandomWrite = true,
+                        filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
+                    };
+                    _storey.Create();
+                    if (!_storey.IsCreated())
+                    {
+                        Object.Destroy(_storey);
+                        _storey = null;
+                    }
+                }
+                if (_storey == null) Plugin.MyLog.LogWarning("[TraceSix] Seal Far Interiors: the cells' storey texture could not be made: coarse cells past an indoor surface's own floor and ceiling count as another storey.");
                 if (!_amb.IsCreated())
                 {
                     Plugin.MyLog.LogError("[TraceSix] The light volumes' texture (" + NX + " x " + NY * Levels + " x " + NZ * 6 + ") could not be created: no indirect light.");
@@ -586,6 +789,21 @@ namespace TraceSix.Source
                         _scatterOk &= _lit[f].IsCreated();
                     }
                     _aimFlat = Flat("TraceSix Slab Aim", w, NY, RenderTextureFormat.ARGB64);
+                    if (_noise == null && SystemInfo.SupportsRandomWriteOnRenderTextureFormat(RenderTextureFormat.ARGBFloat))
+                    {
+                        _noise = new RenderTexture(NX, NY * Levels, 0, RenderTextureFormat.ARGBFloat, RenderTextureReadWrite.Linear)
+                        {
+                            name = "TraceSix Cell Noise", dimension = TextureDimension.Tex3D, volumeDepth = NZ, enableRandomWrite = true,
+                            filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
+                        };
+                        _noise.Create();
+                    }
+                    _noiseFlat = Flat("TraceSix Slab Noise", w, NY, RenderTextureFormat.ARGBFloat);
+                    _noiseOk = _noise != null && _noise.IsCreated() && _noiseFlat.IsCreated();
+                    _litNoiseIds = new RenderTargetIdentifier[7];
+                    for (int f = 0; f < 6; f++) _litNoiseIds[f] = _lit[f];
+                    _litNoiseIds[6] = _noiseFlat;
+                    if (!_noiseOk) Plugin.MyLog.LogWarning("[TraceSix] Calm Noisy Light Cells: the cells' noise texture could not be made: every cell takes the same share of each update.");
                     _putRT = Flat("TraceSix Slab Put", w, NY, RenderTextureFormat.R8);
                     _pick = new Texture2D(w, NY, TextureFormat.RGBA32, false, true)
                         { name = "TraceSix Redo List", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave };
@@ -624,10 +842,57 @@ namespace TraceSix.Source
             {
                 _join = Flat("TraceSix Cell Joins", NX * Slab, NY, RenderTextureFormat.ARGB32);
             }
+            // "Cell Visibility": the cells' direction maps, while the setting is on and the updates go by the list
+            bool wantVis = GiConfig.CellVis.Value && _scatterOk && VisUavOk;
+            if (!wantVis && _vis != null) DropVis();
+            if (wantVis && _vis == null && !_visFailed)
+            {
+                _pVisFold = _mat.FindPass("VISFOLD");
+                _pVisPut = _mat.FindPass("VISPUT");
+                if (_pVisFold >= 0 && _pVisPut >= 0)
+                {
+                    _vis = new RenderTexture(NX * VisK, NY * Levels * VisK, 0, RenderTextureFormat.RGHalf, RenderTextureReadWrite.Linear)
+                    {
+                        name = "TraceSix Cell Visibility", dimension = TextureDimension.Tex3D, volumeDepth = NZ, enableRandomWrite = true,
+                        filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
+                    };
+                    _vis.Create();
+                }
+                if (_vis == null || !_vis.IsCreated())
+                {
+                    Plugin.MyLog.LogWarning("[TraceSix] Cell Visibility: the cells' direction maps could not be made (or the bundle has no VISFOLD pass): the cells are not tested for what they see.");
+                    DropVis();
+                    _visFailed = true;
+                }
+                else
+                {
+                    var clear = new CommandBuffer { name = "TraceSix Cell Visibility Clear" };   // no rays yet
+                    clear.SetRenderTarget(new RenderTargetIdentifier(_vis, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
+                    clear.ClearRenderTarget(false, true, Color.clear);
+                    GiGpuTimer.Run(clear);
+                    clear.Release();
+                    Shader.SetGlobalTexture(IdVis, _vis);
+                    Plugin.LogDetail("[TraceSix] Cell Visibility: each cell's " + VisK + " x " + VisK + " direction map of how far its rays went ("
+                        + (_vis.width * (float)_vis.height * _vis.volumeDepth * 4 / (1024f * 1024f)).ToString("F0") + " MB).");
+                }
+            }
+            if (_vis != null && _visFlat == null)                                // (slab-sized: made again with the slab)
+            {
+                _visFlat = Flat("TraceSix Slab Visibility", NX * Slab * VisK, NY * VisK, RenderTextureFormat.RGHalf);
+                if (!_visFlat.IsCreated())
+                {
+                    Plugin.MyLog.LogWarning("[TraceSix] Cell Visibility: the slab's direction maps could not be made: the cells are not tested for what they see.");
+                    DropVis();
+                    _visFailed = true;
+                }
+            }
+            Shader.SetGlobalFloat(IdCellVis, _vis != null && !GiTest.NoVis ? 1f : 0f);
+            EnsureGlass();
             if (_pRefill < 0) _pRefill = _mat.FindPass("REFILL");
             if (_pMark < 0) _pMark = _mat.FindPass("RAYMARK");
             if (_pZero < 0) _pZero = _mat.FindPass("ZERO");
             if (!_fresh) return true;
+            _half = false;
             GiStartup.Note("the light volumes emptied for a fresh fill");
 
             // Empty volumes: a cell with alpha 0 counts for nothing, so an unfilled volume hands over to the
@@ -635,6 +900,17 @@ namespace TraceSix.Source
             _cb.Clear();
             _cb.SetRenderTarget(new RenderTargetIdentifier(_amb, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
             _cb.ClearRenderTarget(false, true, Color.clear);
+            if (_storey != null)
+            {
+                _cb.SetRenderTarget(new RenderTargetIdentifier(_storey, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
+                _cb.ClearRenderTarget(false, true, Color.clear);
+            }
+            if (_vis != null)
+            {
+                _cb.SetRenderTarget(new RenderTargetIdentifier(_vis, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
+                _cb.ClearRenderTarget(false, true, Color.clear);
+            }
+            if (_glassLight != null) _glassWhole = 0;
             _blendLive = false;                              // the blended copy starts over from this (Tick)
             for (int c = 0; c < Levels; c++)
             {
@@ -644,9 +920,11 @@ namespace TraceSix.Source
                 g.min = Vector3Int.zero;
                 Publish(c);
             }
-            Graphics.ExecuteCommandBuffer(_cb);
+            GiGpuTimer.Run(_cb);
             Shader.SetGlobalTexture(IdRay, _ray);
             Shader.SetGlobalTexture(IdState, _state);
+            if (_storey != null) Shader.SetGlobalTexture(IdStorey, _storey);
+            Shader.SetGlobalFloat(IdStoreyOn, _storey != null ? 1f : 0f);
             Shader.SetGlobalMatrixArray("_GiIndoor", _indoor);
             Shader.SetGlobalFloat("_GiIndoorCount", _indoorCount);
             PublishIndoorIndex();
@@ -655,6 +933,7 @@ namespace TraceSix.Source
             _wakeNext.Clear();
             _wakeNextLamp.Clear();
             _wakeLamp = false;
+            _rtCellsWere = GiRtCells.Wanted;
             _rushFull = false;
             System.Array.Clear(_rushLeft, 0, Levels);
             _fresh = false;
@@ -674,8 +953,16 @@ namespace TraceSix.Source
                 _cb.SetViewport(new Rect(0, Base(1), NX, NY));
                 _cb.DrawProcedural(Matrix4x4.identity, _mat, _pZero, MeshTopology.Triangles, 3);
             }
-            Graphics.ExecuteCommandBuffer(_cb);
+            for (int z = 0; _storey != null && z < NZ; z++)       // its storeys too: a texel the next window keeps would hold another cell's
+            {
+                _cb.SetRenderTarget(new RenderTargetIdentifier(_storey, 0, CubemapFace.Unknown, z));
+                _cb.SetViewport(new Rect(0, Base(1), NX, NY));
+                _cb.DrawProcedural(Matrix4x4.identity, _mat, _pZero, MeshTopology.Triangles, 3);
+            }
+            GiGpuTimer.Run(_cb);
+            _half = false;
             _blendLive = false;                              // ... and the blended copy with it (Tick)
+            if (_glassLight != null) _glassWhole = 0;
             g.layer = 0;
             g.sweeps = 0;
             g.min = Vector3Int.zero;
@@ -685,6 +972,7 @@ namespace TraceSix.Source
         // Every redo in progress starts over (what a cost-test set-up left half done is not carried on).
         public static void Restart()
         {
+            _half = false;
             foreach (Grid g in _g) g.layer = 0;
         }
 
@@ -701,6 +989,7 @@ namespace TraceSix.Source
             if (_state != null) { _state.Release(); Object.Destroy(_state); _state = null; }
             if (_join != null) { _join.Release(); Object.Destroy(_join); _join = null; }
             DropScratch();
+            _half = false;
             foreach (Grid g in _g) g.layer = 0;
         }
 
@@ -750,8 +1039,23 @@ namespace TraceSix.Source
             }
         }
 
+        // GiGpuTimer's name for the update's run (its buffer's name and Redo's)
+        internal const string RedoTimed = "TraceSix Light Volumes (Redo)", RedoTimed2 = "TraceSix Light Volumes: The Rest (Redo)";
+
         private static void Redo(Camera cam, bool lighter)
         {
+            // the rest of the redo begun the frame before (GiConfig.SplitRedo)
+            if (_half)
+            {
+                _half = false;
+                // (not if frames were missed since: nothing says the volumes are as that half left them - its layer is redone)
+                if (Time.frameCount - _halfFrame <= 2)
+                {
+                    GiGpuTimer.Run(_cb2);
+                    EndRedo(_halfC);
+                }
+                return;
+            }
             // Whose turn: while the volumes are first filling, the one in use that is furthest behind (so the
             // picture can start as soon as all are done twice, whatever their place in the round); then the round.
             // The 1 m volume waits until the light is on: the lookups pass it by until it is filled.
@@ -776,6 +1080,7 @@ namespace TraceSix.Source
             Shader.SetGlobalFloat(IdLookup, 1f);
 
             _cb.Clear();
+            GiGpuTimer.Pass(_cb, RedoTimed, "set-up, refill as you move");
             _refillCopied = false;
             // The update reads each cell's own light; the picture, after it, the blended copy where one is kept.
             _blendNow = _blendOk && !lighter;
@@ -790,7 +1095,7 @@ namespace TraceSix.Source
             for (int l = 0; l < Levels; l++) if (l != 1 || _between) Track(l, cp);   // the windows follow the camera
             // The list is sent only when it has cells that have just come into reach (after Track, which finds
             // them); in any other redo the shader works the same order out from _colTex. (Sending it every
-            // frame cost 0.14 ms a frame - his cost log of 0.24.43 - against 0.03 ms of this code.)
+            // frame costs 0.14 ms a frame, against 0.03 ms of this code.)
             if (_scatterNow && _rushLeft[c] > 0 && _newCells[c].Count == 0)
             {
                 EnqueueRush(c);
@@ -815,6 +1120,25 @@ namespace TraceSix.Source
             bool aim = _aimOk;
             _cb.SetGlobalFloat(IdCellAimOn, aim ? 1f : 0f);
             _cb.SetGlobalFloat(IdCellRays, GiConfig.CellRays.Value == 16 ? 16f : RayW * RayH);
+            bool calm = _noiseOk && _scatterNow && GiConfig.CellNoise.Value;
+            if (calm && !_noiseWas)
+            {
+                // switched on: what it held (if anything) may be another cell's by now - every cell starts its noise again
+                _cb.SetRenderTarget(new RenderTargetIdentifier(_noise, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
+                _cb.ClearRenderTarget(false, true, Color.clear);
+            }
+            _noiseWas = calm;
+            _cb.SetGlobalVector(IdCellNoise, new Vector4(calm ? 1f : 0f, CalmNoise, LeastShare, 0f));
+            if (calm) _cb.SetGlobalTexture(IdCellNoiseVol, _noise);
+            Shader.SetGlobalFloat(IdSealFar, GiConfig.SealFar.Value ? 1f : 0f);   // "Seal Far Interiors": STATE / REFILL's Dead, the lookup
+            // The cells' rays switched between the voxels and the real triangles ("Ray-Traced Light Cells", or the
+            // D3D12 side becoming ready after the cells were filled): all of them relearn.
+            bool rtCells = GiRtCells.Wanted;
+            if (rtCells != _rtCellsWere)
+            {
+                _rtCellsWere = rtCells;
+                RelearnAll(cp, rtCells ? "The light cells' rays now run on the real triangles" : "The light cells' rays now march through the voxels");
+            }
             if (_wake.w > 0f && _g[0].sweeps >= _wakeUntil)
             {
                 _wake = Vector4.zero;
@@ -832,60 +1156,123 @@ namespace TraceSix.Source
             _cb.SetGlobalVector(IdWake, _wake);
             // x: the running wake is a lamp's (a settled cell in it starts over), y: within a moment of the switch (every
             // woken cell does: a lamp flicked off and on again is as quick the second time)
-            _cb.SetGlobalVector(IdWakeLamp, new Vector4(_wake.w > 0f && _wakeLamp ? 1f : 0f, Time.unscaledTime < _lampResetUntil ? 1f : 0f, 0f, 0f));
+            var wakeLamp = new Vector4(_wake.w > 0f && _wakeLamp ? 1f : 0f, Time.unscaledTime < _lampResetUntil ? 1f : 0f, 0f, 0f);
+            _cb.SetGlobalVector(IdWakeLamp, wakeLamp);
             if (_rushFull && _rushLeft[0] <= 0 && _rushLeft[1] <= 0 && _newCells[0].Count == 0 && _newCells[1].Count == 0) _rushFull = false;
             _cb.SetGlobalVector(IdNewMin, new Vector4(g.min.x, g.min.y, g.min.z, young));
-            _cb.SetGlobalMatrix(IdRayRot, Matrix4x4.Rotate(RandomRotation()));
+            Matrix4x4 rayRot = Matrix4x4.Rotate(RandomRotation());
+            _cb.SetGlobalMatrix(IdRayRot, rayRot);
             // (SixBench's detail run, GiTest: the rays shot a second time on the same inputs, or the stages after
             // one left out - or all of it worked out and none run)
             int upTo = GiTest.VolUpTo;
             bool whole = upTo <= 1;
             _cb.SetGlobalFloat(IdRayHold, BudgetOn ? _hold[c] : 0f);
+            GiGpuTimer.Pass(_cb, RedoTimed, "cell states");
             _cb.SetRenderTarget(_state);                                         // what each cell of the slab does
+            if (_storey != null) _cb.SetRandomWriteTarget(6, _storey);           // (and its storey: Seal Far Interiors)
             _cb.DrawProcedural(Matrix4x4.identity, _mat, PassState, MeshTopology.Triangles, 3);
+            if (_storey != null) _cb.ClearRandomWriteTargets();
             ReadStates(c);
+            GiGpuTimer.Pass(_cb, RedoTimed, "ray marks");
             if (whole || upTo >= 3) MarkRays();
             for (int again = !whole && upTo < 4 ? 0 : GiTest.VolTwice == 2 ? 2 : 1; again > 0; again--)
             {
-                _cb.SetRenderTarget(_ray);                                       // its rays, where a cell shoots
+                if (GiRtCells.Trace(_cb, _mat, _ray, cp)) continue;              // "Ray-Traced Light Cells": on the real triangles
+                GiGpuTimer.Pass(_cb, RedoTimed, "rays: voxel march");
+                _cb.SetRenderTarget(GiMrt.Of(_ray, _rayDist), _ray);             // its rays (and how far each went), where a cell shoots
                 _cb.DrawProcedural(Matrix4x4.identity, _mat, PassTrace, MeshTopology.Triangles, 3);
+            }
+            // A redo over two frames (GiConfig.SplitRedo): the rays this frame; what follows goes into _cb2 for the next, with every value its
+            // passes read set again (other buffers run in between). Meanwhile the picture reads the volumes as they are.
+            bool split = GiConfig.SplitRedo.Value && Ready && !lighter && _scatterNow && upTo == 0 && GiTest.VolTwice == 0 && !rtCells;
+            CommandBuffer cb = _cb;
+            string timed = RedoTimed;
+            if (split)
+            {
+                GiGpuTimer.PassEnd(_cb);
+                _cb.SetGlobalTexture(IdAmb, _blendNow ? _ambS : _amb);
+                cb = _cb2;
+                timed = RedoTimed2;
+                cb.Clear();
+                cb.SetGlobalTexture(IdAmb, _amb);
+                cb.SetGlobalFloat(IdCellBlend, _blendNow ? 1f : 0f);
+                cb.SetGlobalFloat(IdNoHit, GiTest.NoHit);
+                cb.SetGlobalFloat(IdHitNearest, !GiTest.HitFull ? 1f : 0f);
+                if (listed) cb.SetGlobalTexture(IdPick, _pick);
+                cb.SetGlobalTexture(IdColOff, _colTex);
+                cb.SetGlobalFloat(IdPickOn, listed ? 1f : 2f);
+                cb.SetGlobalVector(IdUpdate, new Vector4(c, History, g.layer, g.sweeps));
+                cb.SetGlobalFloat(IdLevels, BetweenInUse ? 4f : 3f);
+                cb.SetGlobalFloat(IdRest, 1f);
+                cb.SetGlobalFloat(IdCellAimOn, aim ? 1f : 0f);
+                cb.SetGlobalFloat(IdCellRays, GiConfig.CellRays.Value == 16 ? 16f : RayW * RayH);
+                cb.SetGlobalVector(IdCellNoise, new Vector4(calm ? 1f : 0f, CalmNoise, LeastShare, 0f));
+                if (calm) cb.SetGlobalTexture(IdCellNoiseVol, _noise);
+                cb.SetGlobalVector(IdWake, _wake);
+                cb.SetGlobalVector(IdWakeLamp, wakeLamp);
+                cb.SetGlobalVector(IdNewMin, new Vector4(g.min.x, g.min.y, g.min.z, young));
+                cb.SetGlobalMatrix(IdRayRot, rayRot);
+                cb.SetGlobalFloat(IdRayHold, BudgetOn ? _hold[c] : 0f);
             }
             if (_scatterNow)
             {
+                GiGpuTimer.Pass(cb, timed, "lighting the rays' ends");
                 for (int again = !whole ? 0 : 1; again > 0; again--)
                 {
-                    _cb.SetRenderTarget(_litIds, _lit[0]);                       // all six facings of the listed cells
-                    _cb.DrawProcedural(Matrix4x4.identity, _mat, _pLightAll, MeshTopology.Triangles, 3);
+                    cb.SetRenderTarget(calm ? _litNoiseIds : _litIds, _lit[0]); // all six facings of the listed cells (and their noise)
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _pLightAll, MeshTopology.Triangles, 3);
                 }
+                GiGpuTimer.Pass(cb, timed, "cell visibility");
+                if (_vis != null && whole && !GiTest.NoVis)
+                {
+                    cb.SetRenderTarget(_visFlat);                               // their direction maps after this redo ("Cell Visibility"; before CELLPUT: the lobes the rays went by)
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _pVisFold, MeshTopology.Triangles, 3);
+                    cb.SetGlobalTexture(IdVisNew, _visFlat);
+                    cb.SetRenderTarget(_putRT);                                 // ... each to its own place
+                    cb.SetRandomWriteTarget(2, _vis);
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _pVisPut, MeshTopology.Triangles, 3);
+                    cb.ClearRandomWriteTargets();
+                }
+                GiGpuTimer.Pass(cb, timed, "cell aim");
                 if (aim && whole)
                 {
-                    _cb.SetRenderTarget(_aimFlat);                               // their lobes after this redo
-                    _cb.DrawProcedural(Matrix4x4.identity, _mat, _pCellAim, MeshTopology.Triangles, 3);
+                    cb.SetRenderTarget(_aimFlat);                               // their lobes after this redo
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _pCellAim, MeshTopology.Triangles, 3);
                 }
+                GiGpuTimer.Pass(cb, timed, "into the volume");
                 for (int again = !whole ? 0 : 1; again > 0; again--)
                 {
-                    for (int f = 0; f < 6; f++) _cb.SetGlobalTexture(IdLit[f], _lit[f]);
-                    _cb.SetGlobalTexture(IdAimNew, _aimFlat);
-                    _cb.SetGlobalFloat(IdPutAim, aim ? 1f : 0f);
-                    _cb.SetRenderTarget(_putRT);                                 // ... each to its own place in the volume
-                    _cb.SetRandomWriteTarget(3, _amb);
-                    if (aim) _cb.SetRandomWriteTarget(5, _aim);
-                    _cb.DrawProcedural(Matrix4x4.identity, _mat, _pPut, MeshTopology.Triangles, 3);
-                    _cb.ClearRandomWriteTargets();
+                    for (int f = 0; f < 6; f++) cb.SetGlobalTexture(IdLit[f], _lit[f]);
+                    cb.SetGlobalTexture(IdAimNew, _aimFlat);
+                    cb.SetGlobalFloat(IdPutAim, aim ? 1f : 0f);
+                    cb.SetRenderTarget(_putRT);                                 // ... each to its own place in the volume
+                    cb.SetRandomWriteTarget(3, _amb);
+                    if (aim) cb.SetRandomWriteTarget(5, _aim);
+                    if (calm)
+                    {
+                        cb.SetGlobalTexture(IdLitNoise, _noiseFlat);
+                        cb.SetRandomWriteTarget(7, _noise);
+                    }
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _pPut, MeshTopology.Triangles, 3);
+                    cb.ClearRandomWriteTargets();
                 }
+                GiGpuTimer.Pass(cb, timed, "blended copy");
                 if (_blendNow && whole)
                 {
-                    _cb.SetRenderTarget(_join);                                  // which cells each of them is blended with
-                    _cb.DrawProcedural(Matrix4x4.identity, _mat, _pJoin, MeshTopology.Triangles, 3);
-                    _cb.SetGlobalTexture(IdJoin, _join);
-                    _cb.SetRenderTarget(_putRT);                                 // ... and their places in the blended copy
-                    _cb.SetRandomWriteTarget(4, _ambS);
-                    _cb.DrawProcedural(Matrix4x4.identity, _mat, _pBlendPut, MeshTopology.Triangles, 3);
-                    _cb.ClearRandomWriteTargets();
+                    cb.SetRenderTarget(_join);                                  // which cells each of them is blended with
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _pJoin, MeshTopology.Triangles, 3);
+                    cb.SetGlobalTexture(IdJoin, _join);
+                    cb.SetRenderTarget(_putRT);                                 // ... and their places in the blended copy
+                    cb.SetRandomWriteTarget(4, _ambS);
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _pBlendPut, MeshTopology.Triangles, 3);
+                    cb.ClearRandomWriteTargets();
                 }
+                GiGpuTimer.Pass(cb, timed, "window glass light");
+                if (whole) PutGlass(cb);
             }
             else
             {
+                GiGpuTimer.Pass(_cb, RedoTimed, "lighting the rays' ends");
                 for (int again = !whole ? 0 : 1; again > 0; again--)
                     for (int z = g.layer; z < g.layer + Slab; z++)                   // folded into the six facings, into the slab
                         for (int f = 0; f < 6; f++)
@@ -894,6 +1281,7 @@ namespace TraceSix.Source
                             _cb.SetRenderTarget(new RenderTargetIdentifier(_scratch, 0, CubemapFace.Unknown, (z - g.layer) * 6 + f));
                             _cb.DrawProcedural(Matrix4x4.identity, _mat, PassLight, MeshTopology.Triangles, 3);
                         }
+                GiGpuTimer.Pass(_cb, RedoTimed, "cell aim");
                 if (aim && whole)
                     for (int z = g.layer; z < g.layer + Slab; z++)                   // each cell's lobes after this redo (they read what the volume held: before the copies)
                     {
@@ -901,6 +1289,7 @@ namespace TraceSix.Source
                         _cb.SetRenderTarget(new RenderTargetIdentifier(_aimScratch, 0, CubemapFace.Unknown, z - g.layer));
                         _cb.DrawProcedural(Matrix4x4.identity, _mat, _pCellAim, MeshTopology.Triangles, 3);
                     }
+                GiGpuTimer.Pass(_cb, RedoTimed, "into the volume");
                 for (int again = !whole ? 0 : 1; again > 0; again--)
                     for (int z = g.layer; z < g.layer + Slab; z++)                   // ... and the slab into the volume
                         for (int f = 0; f < 6; f++)
@@ -908,6 +1297,7 @@ namespace TraceSix.Source
                 if (aim && whole)
                     for (int z = g.layer; z < g.layer + Slab; z++)
                         _cb.CopyTexture(_aimScratch, z - g.layer, 0, 0, 0, NX, NY, _aim, z, 0, 0, Base(c));
+                GiGpuTimer.Pass(_cb, RedoTimed, "blended copy");
                 if (_blendNow && whole)
                 {
                     _cb.SetRenderTarget(_join);                                      // which cells each cell of the slab is blended with
@@ -922,12 +1312,29 @@ namespace TraceSix.Source
                         }
                 }
             }
-            _cb.SetGlobalTexture(IdAmb, _blendNow ? _ambS : _amb);               // what the picture reads
+            GiGpuTimer.PassEnd(cb);
+            cb.SetGlobalTexture(IdAmb, _blendNow ? _ambS : _amb);                // what the picture reads
+            if (split)
+            {
+                GiGpuTimer.Run(_cb);                                             // the rays now, _cb2 next frame
+                _blendLive = _blendNow;
+                _half = true;
+                _halfFrame = Time.frameCount;
+                _halfC = c;
+                return;
+            }
             if (upTo != 1)
             {
-                Graphics.ExecuteCommandBuffer(_cb);
+                GiGpuTimer.Run(_cb);
                 _blendLive = _blendNow;
             }
+            EndRedo(c);
+        }
+
+        // A redo done: its volume's next layer, and a sweep counted when it has gone round
+        private static void EndRedo(int c)
+        {
+            Grid g = _g[c];
             g.layer += Slab;
             if (g.layer < NZ) return;
             g.layer = 0;
@@ -972,6 +1379,11 @@ namespace TraceSix.Source
             _cb.SetRenderTarget(_refillRT);
             _cb.SetRandomWriteTarget(3, _amb);
             if (_blendNow) _cb.SetRandomWriteTarget(4, _ambS);                   // the blended copy takes the same new cells
+            if (_storey != null) _cb.SetRandomWriteTarget(6, _storey);           // their storeys (Seal Far Interiors)
+            if (_vis != null) _cb.SetRandomWriteTarget(2, _vis);                 // their direction maps, emptied ("Cell Visibility")
+            _cb.SetGlobalFloat(IdVisPut, _vis != null ? 1f : 0f);
+            if (_glassLight != null) GlassTargets(_cb, -1);                      // the glass grid's
+            else _cb.SetGlobalVector(IdGlassPut, Vector4.zero);
             _cb.DrawProcedural(Matrix4x4.identity, _mat, _pRefill, MeshTopology.Triangles, 3);
             _cb.ClearRandomWriteTargets();
             _cb.SetGlobalTexture(IdAmb, _amb);
@@ -992,28 +1404,34 @@ namespace TraceSix.Source
         // reads (TraceSixProbes.shader: KindAt, Level). The surface's own mark; in every light volume in use each
         // point the search tries and why its cell is refused, the cell taken, what it holds and how much sky its
         // centre sees; the cells around; then the voxels above and below, and the meshes there.
-        public static void Spot(Camera cam)
+        // The nearest collider past arm's length that is not the player's own (also GiSpotAim, which draws it).
+        internal static bool SpotHit(Camera cam, out RaycastHit hit)
         {
-            RaycastHit hit = default;
+            hit = default;
             float best = float.MaxValue;
             Transform self = cam.transform.root;
-            // The nearest collider past arm's length that is not the player's own.
             foreach (RaycastHit h in Physics.RaycastAll(cam.transform.position, cam.transform.forward, 300f, ~0, QueryTriggerInteraction.Ignore))
                 if (h.distance > 1.5f && h.distance < best && !h.collider.transform.IsChildOf(self)) { best = h.distance; hit = h; }
-            if (best == float.MaxValue) { Plugin.MyLog.LogInfo("[TraceSix] Spot: nothing under the crosshair between 1.5 and 300 m."); return; }
+            return best < float.MaxValue;
+        }
+
+        public static void Spot(Camera cam)
+        {
+            if (!SpotHit(cam, out RaycastHit hit)) { Plugin.MyLog.LogInfo("[TraceSix] Spot: nothing under the crosshair between 1.5 and 300 m."); return; }
+            float best = hit.distance;
             Vector3 p = hit.point, n = hit.normal, eye = cam.transform.position;
             string name = hit.collider.name;
             int sky = Mathf.RoundToInt((SkyAmbientUp().x + SkyAmbientUp().y + SkyAmbientUp().z) / 3f * 1000f);
-            bool steady = true, sight = true;   // ("Steady Lookup", "Light Cells By Sight": always on since 0.24.148)
+            bool steady = true;   // (steady lookup: always on)
             VoxelScene.ReadOpacity(0, (o0, s0, v0) => VoxelScene.ReadOpacity(1, (o1, s1, v1) => VoxelScene.ReadOpacity(2, (o2, s2, v2) => VoxelScene.ReadOpacity(3, (o3, s3, v3) =>
-                VoxelScene.ReadFaces(1, f1 => VoxelScene.ReadFaces(2, f2 =>
+                VoxelScene.ReadFaces(0, f0 => VoxelScene.ReadFaces(1, f1 => VoxelScene.ReadFaces(2, f2 => VoxelScene.ReadFaces(3, f3 =>
             {
-                var vox = new Vox { org = new[] { o0, o1, o2, o3 }, size = new[] { s0, s1, s2, s3 }, at = new[] { v0, v1, v2, v3 }, pos = new[] { null, f1, f2, null } };
+                var vox = new Vox { org = new[] { o0, o1, o2, o3 }, size = new[] { s0, s1, s2, s3 }, at = new[] { v0, v1, v2, v3 }, pos = new[] { f0, f1, f2, f3 } };
                 var sb = new System.Text.StringBuilder();
                 sb.Append("[TraceSix] Spot: '").Append(name).Append("' at ").Append(p.ToString("F1")).Append(", ").Append(best.ToString("F1")).Append(" m away, facing ")
                   .Append(n.ToString("F2")).Append("; the camera at ").Append(eye.ToString("F1")).Append(". Open sky gives ").Append(sky)
-                  .Append(" (light numbers are in the game's kind of number x1000). Not redone here: a cell of the other kind taken where the surface sees its centre, ")
-                  .Append("and the mark and first steps stopping short of what is in front of the surface - the mark and the searches below are the old rule's; ")
+                  .Append(" (light numbers are in the game's kind of number x1000). Not redone here: a cell of the other kind, or one past the surface's own ceiling or floor, taken where the surface sees its centre (here left out), ")
+                  .Append("the mark and first steps stopping short of what is in front of the surface, and the search among the 27 around taking a cell wholly inside the surface's storey first - the mark and the searches below are the old rule's; ")
                   .Append("the view Show Which Probes Answer shows the mark the picture uses.");
 
                 // The surface's own mark (the shader's KindAt).
@@ -1025,21 +1443,113 @@ namespace TraceSix.Source
                 bool box = IndoorCpu(p + n * (0.5f * CellSize[0]));
                 vox.At(p, out float vsP);
                 float off = 1.5f * Mathf.Max(vsP, CellSize[0]);
-                float left = vox.Up(p + m * off, false, out float stop);
+                float ownOff = Vector3.Dot(m * off, n);
+                // straight up from `at` + the mark's offset: what is left of the ray; by = the voxel that decided
+                float LeftUp(Vector3 at, out float stopAt, out string by) => vox.UpVoxels(at + m * off, n, ownOff, out stopAt, out by);
+                string Told(float leftAt, float stopAt, string by) =>
+                    (stopAt >= 0f ? "stopped " + stopAt.ToString("F1") + " m up" : (100f * leftAt).ToString("F0") + "% of the ray left") + (by != null ? " (" + by + ")" : "");
+                float left = LeftUp(p, out float stop, out string decided);
                 bool indoor = box && left <= 0.5f;
+                // "Seal Far Interiors": the storey the coarse cells are measured against (the shader's OtherStorey), from the mark's start.
+                Storey storey = null;
+                if (indoor && GiConfig.SealFar.Value)
+                {
+                    Vector3 markAt = p + m * off;
+                    float down = vox.SlabAlong(markAt, -1f, 64f);
+                    storey = new Storey { vox = vox, refY = markAt.y, ceilY = stop >= 0f ? markAt.y + stop : float.MaxValue, floorY = down >= 0f ? markAt.y - down : float.MinValue };
+                }
                 sb.Append("\n  The surface's own mark (which cells the 1 m, 2 m and 8 m volumes may give it): ").Append(indoor ? "INDOOR" : "OUTDOOR")
                   .Append(". Inside one of the game's interior volumes: ").Append(box ? "yes" : "NO").Append("; straight up from ").Append(off.ToString("F2"))
-                  .Append(" m off it (the surface is in ").Append(vsP > 0f ? vsP + " m voxels" : "no voxel volume").Append("): ")
-                  .Append(stop >= 0f ? "stopped " + stop.ToString("F1") + " m up" : "nothing stops it, " + (100f * left).ToString("F0") + "% of the ray left").Append('.');
+                  .Append(" m off it (the surface is in ").Append(vsP > 0f ? vsP + " m voxels" : "no voxel volume")
+                  .Append("), voxel by voxel, counting surfaces facing either way: ").Append(Told(left, stop, decided)).Append('.');
+                sb.Append("\n  The mark at heights around the point:");
+                for (int k = -5; k <= 5; k++)
+                {
+                    Vector3 at = p + Vector3.up * (0.05f * k);
+                    bool boxAt = IndoorCpu(at + n * (0.5f * CellSize[0]));
+                    float leftAt = LeftUp(at, out float stopAt, out string byAt);
+                    sb.Append("\n    ").Append(k >= 0 ? "+" : "").Append((0.05f * k).ToString("F2")).Append(" m: ")
+                      .Append(boxAt && leftAt <= 0.5f ? "INDOOR" : "OUTDOOR").Append(" (").Append(Told(leftAt, stopAt, byAt)).Append(')');
+                }
+                // Where the picture's start points can land: its facing comes from neighbouring depths and wanders with
+                // distance, and a short way out (WayOut) starts the look up nearer the surface.
+                Vector3 markAlong = Vector3.Cross(Vector3.up, n);
+                markAlong = markAlong.sqrMagnitude > 1e-4f ? markAlong.normalized : Vector3.right;
+                sb.Append("\n  Inside one of the game's interior volumes at these distances off the surface (the picture asks at 0.25 m, nearer with a short way out):");
+                foreach (float markOff in new[] { 0f, 0.02f, 0.05f, 0.1f, 0.25f, 0.5f, 0.75f })
+                    sb.Append(markOff == 0f ? " " : ", ").Append(markOff.ToString("F2")).Append(" m ").Append(IndoorCpu(p + n * markOff) ? "yes" : "NO");
+                sb.Append("\n  Straight up voxel by voxel from start points off the surface, and 0.25 m to either side along it:");
+                foreach (float markOff in new[] { 0.1f, 0.375f, 0.75f })
+                    foreach (float markSide in new[] { -0.25f, 0f, 0.25f })
+                    {
+                        Vector3 markStart = p + n * markOff + markAlong * markSide;
+                        float leftStart = vox.UpVoxels(markStart, n, markOff, out float stopStart, out string byStart);
+                        sb.Append("\n    ").Append(markOff.ToString("F3")).Append(" m off, ").Append(markSide >= 0f ? "+" : "").Append(markSide.ToString("F2"))
+                          .Append(" m along (").Append(markStart.ToString("F2")).Append("): ").Append(leftStart <= 0.5f ? "something overhead" : "NOTHING overhead")
+                          .Append(", ").Append(Told(leftStart, stopStart, byStart));
+                    }
+                if (storey != null)
+                    sb.Append("\n  Seal Far Interiors' storey test (the 1 m, 2 m and 8 m cells): this storey runs from height ")
+                      .Append(storey.floorY > -1e30f ? storey.floorY.ToString("F1") : "(no floor found)").Append(" to ")
+                      .Append(storey.ceilY < 1e30f ? storey.ceilY.ToString("F1") : "(no ceiling found)").Append(" (the floor and ceiling over and under the mark's start at ")
+                      .Append(storey.refY.ToString("F1")).Append("). A cell centred above or below that is left out when a floor or ceiling lies in its own column")
+                      .Append(" between its centre and ").Append(storey.refY.ToString("F1")).Append(" (each cell's column measured once by the GPU; one not measured yet counts as another storey).");
 
                 var w = new float[Levels];
+                // One volume's cells (and its walls, with Ray-Traced Light Cells), read back, then `then`.
+                System.Action<int, System.Action<AsyncGPUReadbackRequest, ushort[][]>> read = (c, then) =>
+                {
+                    System.Action<ushort[][]> withWalls = walls => AsyncGPUReadback.Request(_blendLive ? _ambS : _amb, 0, 0, NX, Base(c), NY, 0, NZ * 6,
+                        TextureFormat.RGBAHalf, req => then(req, walls));
+                    RenderTexture wallTex = GiRtCells.PlaneVolume;
+                    if (wallTex == null) { withWalls(null); return; }
+                    AsyncGPUReadback.Request(wallTex, 0, 0, NX, Base(c), NY, 0, NZ, TextureFormat.RGBAHalf, wreq =>
+                    {
+                        ushort[][] walls = null;
+                        if (!wreq.hasError)
+                        {
+                            walls = new ushort[NZ][];
+                            for (int z = 0; z < NZ; z++) walls[z] = wreq.GetData<ushort>(z).ToArray();
+                        }
+                        withWalls(walls);
+                    });
+                };
+                System.Action end = () =>
+                {
+                    try { SpotEnd(p, n, w, indoor, vox, sb); }
+                    catch (System.Exception e) { Plugin.MyLog.LogWarning("[TraceSix] Spot failed: " + e); }
+                };
                 System.Action<int> level = null;
                 level = c =>
                 {
                     if (c == Levels)
                     {
-                        try { SpotEnd(p, n, w, indoor, vox, sb); }
-                        catch (System.Exception e) { Plugin.MyLog.LogWarning("[TraceSix] Spot failed: " + e); }
+                        // Seal Far Interiors' hand-back (the shader's IndirectLight, pass 1): no 8 m cell for an indoor surface =
+                        // the 2 m volume in full, past its reach asked where the line of sight to the surface comes within it.
+                        if (storey != null && w[0] < 0.999f && w[1] < 0.999f && w[2] < 0.999f && w[3] <= 0f && _g[2].amb != null)
+                        {
+                            Vector3 off = p - eye;
+                            float S2 = CellSize[2];
+                            float Fit(float half, float d) => (half - HandBackMargin) / Mathf.Max(Mathf.Abs(d) / S2, 1e-4f);
+                            float s = Mathf.Clamp01(Mathf.Min(Mathf.Min(Fit(0.5f * NX, off.x), Fit(0.5f * NY, off.y)), Fit(0.5f * NZ, off.z)));
+                            Vector3 at = eye + off * s;
+                            Vector3Int min2 = _g[2].min;
+                            read(2, (req, walls) =>
+                            {
+                                sb.Append("\n  Seal Far Interiors' hand-back: the 8 m volume gave this indoor surface nothing, so the 2 m volume answers in full, asked ")
+                                  .Append(s >= 1f ? "at the surface (within its reach)" : "at " + at.ToString("F1") + ", " + ((1f - s) * off.magnitude).ToString("F1")
+                                      + " m toward the camera, where the line of sight comes within its reach").Append(':');
+                                try
+                                {
+                                    SpotLevel(2, min2, req, at, n, m, eye, indoor, vox, walls, storey, true, sb, out bool answered);
+                                    if (answered) w[2] = 1f;
+                                }
+                                catch (System.Exception e) { sb.Append("\n    failed: ").Append(e.Message); }
+                                end();
+                            });
+                            return;
+                        }
+                        end();
                         return;
                     }
                     Grid g = _g[c];
@@ -1050,23 +1560,28 @@ namespace TraceSix.Source
                         return;
                     }
                     Vector3Int min = g.min;      // the window as it is in the frame the texture is read
-                    AsyncGPUReadback.Request(_blendLive ? _ambS : _amb, 0, 0, NX, Base(c), NY, 0, NZ * 6, TextureFormat.RGBAHalf, req =>
+                    read(c, (req, walls) =>
                     {
-                        try { w[c] = SpotLevel(c, min, req, p, n, m, eye, indoor, sight, vox, sb); }
+                        try { w[c] = SpotLevel(c, min, req, p, n, m, eye, indoor, vox, walls, storey, false, sb, out _); }
                         catch (System.Exception e) { sb.Append("\n  ").Append(CellSize[c]).Append(" m light volume: failed: ").Append(e.Message); }
                         level(c + 1);
                     });
                 };
                 level(0);
-            }))))));
+            }))))))));
         }
 
         // One light volume's part of Spot: the shader's Level for that surface. Returns the weight it answers with.
-        private static float SpotLevel(int c, Vector3Int min, AsyncGPUReadbackRequest req, Vector3 p, Vector3 n, Vector3 m, Vector3 eye, bool indoor, bool sight,
-            Vox vox, System.Text.StringBuilder sb)
+        // handBack: Seal Far Interiors' hand-back asking at p (a point on the line of sight); answered = it found a cell.
+        private static float SpotLevel(int c, Vector3Int min, AsyncGPUReadbackRequest req, Vector3 p, Vector3 n, Vector3 m, Vector3 eye, bool indoor,
+            Vox vox, ushort[][] walls, Storey storey, bool handBack, System.Text.StringBuilder sb, out bool answered)
         {
+            answered = false;
             float S = CellSize[c];
-            sb.Append("\n  ").Append(S).Append(" m light volume").Append(_blendLive ? " (as the picture reads it: each cell blended with those around it)" : "").Append(": ");
+            Storey st = c > 0 ? storey : null;
+            st?.Begin();
+            if (handBack) sb.Append("\n    ");
+            else sb.Append("\n  ").Append(S).Append(" m light volume").Append(_blendLive ? " (as the picture reads it: each cell blended with those around it)" : "").Append(": ");
             if (req.hasError) { sb.Append("readback failed."); return 0f; }
             int bx = n.x >= 0f ? 0 : 1, by = n.y >= 0f ? 2 : 3, bz = n.z >= 0f ? 4 : 5;
             // A cell by its place in the world: the texture is a torus (the shader's Wrap).
@@ -1075,13 +1590,14 @@ namespace TraceSix.Source
                 int x = ((a.x % NX) + NX) % NX, y = ((a.y % NY) + NY) % NY, z = ((a.z % NZ) + NZ) % NZ;
                 return Mathf.HalfToFloat(req.GetData<ushort>(block * NZ + z)[(y * NX + x) * 4 + ch]);
             }
-            // What one cell alone would give this surface (the shader's Shade), as a number of the game's.
-            int Lit(Vector3Int a)
+            // What one cell alone would give this surface (the shader's Shade): linear, and as a number of the game's.
+            float Lin(Vector3Int a)
             {
                 float lin = 0f;
                 for (int ch = 0; ch < 3; ch++) lin += Load(a, bx, ch) * n.x * n.x + Load(a, by, ch) * n.y * n.y + Load(a, bz, ch) * n.z * n.z;
-                return Mathf.RoundToInt(Mathf.Pow(Mathf.Max(lin / (3f * Store), 0f), 1f / 2.2f) * 1000f);
+                return lin;
             }
+            int Lit(Vector3Int a) => SpotNumber(Lin(a));
             Vector3 Centre(Vector3Int a) => ((Vector3)a + Vector3.one * 0.5f) * S;
             bool Held(Vector3 at, float margin)
             {
@@ -1093,13 +1609,18 @@ namespace TraceSix.Source
             float reach = away.magnitude;
             Vector3 toEye = away / Mathf.Max(reach, 1e-4f);
             var edge = new Vector3(0.5f * NX - 2f - Mathf.Abs(away.x) / S, 0.5f * NY - 2f - Mathf.Abs(away.y) / S, 0.5f * NZ - 2f - Mathf.Abs(away.z) / S);
-            float weight = Mathf.Clamp01(Mathf.Min(Mathf.Min(edge.x, edge.z) * Fade, edge.y * 0.25f));
-            sb.Append("by distance it would answer with weight ").Append(weight.ToString("F2")).Append('.');
+            float weight = Mathf.Clamp01(Mathf.Min(Mathf.Min(edge.x, edge.z) * FadeNow, edge.y * 0.25f));
+            if (!handBack)
+            {
+                sb.Append("by distance it would answer with weight ").Append(weight.ToString("F2")).Append('.');
+                if (walls != null) sb.Append("\n    ").Append(SpotWallCount(walls, min));
+            }
 
             bool any = c == 0;                   // the 0.5 m volume takes cells of either mark
             bool found = false, outside = false;
             Vector3Int home = default;
-            sb.Append("\n    The search: off the surface by");
+            Vector3 lookup = default;            // the point Blend is asked at, in cells (the shader's g + cmin)
+            sb.Append(handBack ? "The search: off that point (along the surface's facing) by" : "\n    The search: off the surface by");
             for (int k = 1; k <= 16; k++)
             {
                 float along = 0.5f * S * (k - 4);
@@ -1109,9 +1630,12 @@ namespace TraceSix.Source
                 Vector3Int a = Fl3(at / S);
                 float al = Load(a, bx, 3);
                 bool open = al > 0.25f, front = any || Vector3.Dot(Centre(a) - p, n) > 0f, fits = any || (al < 0.8f) == indoor;
+                string why = open && front && fits && st != null ? st.Why(Centre(a)) : null;
+                bool across = why != null;
                 sb.Append(k == 1 || k == 5 ? " " : ", ").Append((k <= 4 ? 0.5f * S * k : Mathf.Min(along, reach)).ToString("0.#")).Append(" m ")
-                  .Append(!open ? vox.WhyDead(Centre(a)) : !front ? "behind" : fits ? "TAKEN" : al < 0.8f ? "indoor cell" : "outdoor cell");
-                if (open && front && fits) { found = true; home = a; break; }
+                  .Append(!open ? vox.WhyDead(Centre(a)) : !front ? "behind" : !fits ? (al < 0.8f ? "indoor cell" : "outdoor cell")
+                      : across ? why : "TAKEN");
+                if (open && front && fits && !across) { found = true; home = a; lookup = at / S; break; }
                 if (along >= reach) break;
             }
             sb.Append('.');
@@ -1119,6 +1643,7 @@ namespace TraceSix.Source
             if (!found && c == 0)
             {
                 sb.Append("\n    No open cell on the way: the 0.5 m volume then reads off the voxel's faces (not redone here; \"Log Light Lookup Under Me\" does).");
+                answered = true;
                 return weight;
             }
             Vector3 first = p + m * (0.5f * S);
@@ -1127,7 +1652,7 @@ namespace TraceSix.Source
                 if (!Held(first, 2f)) { sb.Append(" The first point is too near this volume's edge: it gives nothing."); return 0f; }
                 Vector3Int qc = Fl3(first / S);
                 Vector3 q = first / S;
-                int dead = 0, behind = 0, other = 0;
+                int dead = 0, behind = 0, other = 0, storeys = 0;
                 float bestD = float.MaxValue;
                 for (int j = 0; j < 27; j++)
                 {
@@ -1137,16 +1662,23 @@ namespace TraceSix.Source
                     if (Vector3.Dot(Centre(cl) - p, n) <= 0f) { behind++; continue; }
                     if ((al < 0.8f) != indoor) { other++; continue; }
                     Vector3 dd = Vector3.Max(Vector3.Max((Vector3)cl - q, q - ((Vector3)cl + Vector3.one)), Vector3.zero);
-                    if (dd.sqrMagnitude < bestD) { bestD = dd.sqrMagnitude; home = cl; found = true; }
+                    if (dd.sqrMagnitude < bestD)
+                    {
+                        if (st != null && st.Across(Centre(cl))) { storeys++; continue; }
+                        bestD = dd.sqrMagnitude; home = cl; found = true;
+                    }
                 }
                 sb.Append("\n    None on the way. Of the 27 cells around the first point: ").Append(dead).Append(" in geometry, ").Append(behind)
-                  .Append(" centred behind the surface, ").Append(other).Append(" of the other mark, ").Append(27 - dead - behind - other).Append(" it may take.");
+                  .Append(" centred behind the surface, ").Append(other).Append(" of the other mark, ").Append(27 - dead - behind - other).Append(" it may take")
+                  .Append(storeys > 0 ? " (" + storeys + " of those passed over as another storey or past its own ceiling or floor)" : "").Append('.');
                 if (!found)
                 {
-                    sb.Append(" NO CELL FOR THIS SURFACE: this volume gives it nothing and the next coarser one is asked.");
-                    SpotCells(S, min, first, n, Load, Lit, Held, default, false, sb);
+                    sb.Append(handBack ? " NO CELL here either: the surface stays dark." : " NO CELL FOR THIS SURFACE: this volume gives it nothing and the next coarser one is asked.");
+                    SpotCells(S, first, n, Load, Lit, Held, default, false, sb);
                     return 0f;
                 }
+                lookup = new Vector3(Mathf.Clamp(q.x, home.x + 1e-3f, home.x + 1f - 1e-3f), Mathf.Clamp(q.y, home.y + 1e-3f, home.y + 1f - 1e-3f),
+                    Mathf.Clamp(q.z, home.z + 1e-3f, home.z + 1f - 1e-3f));
             }
             Vector3 hc = Centre(home);
             float ha = Load(home, bx, 3);
@@ -1154,6 +1686,10 @@ namespace TraceSix.Source
               .Append((hc.y - p.y).ToString("+0.0;-0.0")).Append(" m in height. Marked ").Append(ha < 0.8f ? "INDOOR" : "OUTDOOR").Append(", holds ").Append(Lit(home))
               .Append(" for this surface, ").Append(Mathf.RoundToInt(Mathf.Pow(Mathf.Max((Load(home, 2, 0) + Load(home, 2, 1) + Load(home, 2, 2)) / (3f * Store), 0f), 1f / 2.2f) * 1000f))
               .Append(" for a floor there.");
+            // its light's age (the shader's FoldInto: a = mark + redos / 256, 40 at most; none written = settled)
+            int age = Mathf.RoundToInt((ha - (ha < 0.8f ? 0.6f : 1f)) * 256f);
+            sb.Append(age <= 0 || age >= 40 ? " Its light: settled (40 updates or more)." : " Its light: " + age
+                + " update(s) old (a start from the next coarser volume counts as 1 - 8 of them; settled at 40).");
             if (c > 0)
             {
                 // The cell's own mark as the voxels have it now.
@@ -1164,12 +1700,119 @@ namespace TraceSix.Source
             // How much of the sky its centre sees through the voxels, and whether the game's own collision
             // agrees that those ways out are open (a window) or has a wall there (a leak).
             sb.Append("\n    ").Append(vox.Sky(hc));
-            SpotCells(S, min, first, n, Load, Lit, Held, home, true, sb);
+            SpotBlend(S, lookup, n, c == 0 ? -1f : (indoor ? 1f : 0f), walls, Load, Lin, st == null ? null : (System.Func<Vector3, bool>)st.Across, sb);
+            SpotCells(S, first, n, Load, Lit, Held, home, true, sb);
+            answered = true;
             return weight;
         }
 
+        private static int SpotNumber(float lin) => Mathf.RoundToInt(Mathf.Pow(Mathf.Max(lin / (3f * Store), 0f), 1f / 2.2f) * 1000f);
+        private static int SpotMod(int v, int by) => ((v % by) + by) % by;
+
+        // What the picture blends for the surface (the shader's Blend): the eight cells round the lookup point, each
+        // with its filter weight and - with Ray-Traced Light Cells on - the wall its own rays found and how much of the point
+        // that wall leaves it (CellPlaneSees). kind: 1 indoor, 0 outdoor, -1 any. walls: that volume's _GiCellPlane, or null.
+        // across: Seal Far Interiors' storey test (by a cell's centre), or null.
+        private static void SpotBlend(float S, Vector3 lookup, Vector3 n, float kind, ushort[][] walls, System.Func<Vector3Int, int, int, float> load,
+            System.Func<Vector3Int, float> lin, System.Func<Vector3, bool> across, System.Text.StringBuilder sb)
+        {
+            int bx = n.x >= 0f ? 0 : 1;
+            Vector3 gc = lookup - Vector3.one * 0.5f;
+            Vector3Int corner = Fl3(gc);
+            Vector3 f = gc - (Vector3)corner;
+            int h = (f.x >= 0.5f ? 1 : 0) | (f.y >= 0.5f ? 2 : 0) | (f.z >= 0.5f ? 4 : 0);
+            var open = new bool[8];
+            for (int i = 0; i < 8; i++) open[i] = load(corner + new Vector3Int(i & 1, (i >> 1) & 1, (i >> 2) & 1), bx, 3) > 0.25f;
+            var joined = new bool[8];
+            joined[h] = true;
+            joined[h ^ 1] = open[h ^ 1];
+            joined[h ^ 2] = open[h ^ 2];
+            joined[h ^ 4] = open[h ^ 4];
+            joined[h ^ 3] = open[h ^ 3] && (joined[h ^ 1] || joined[h ^ 2]);
+            joined[h ^ 5] = open[h ^ 5] && (joined[h ^ 1] || joined[h ^ 4]);
+            joined[h ^ 6] = open[h ^ 6] && (joined[h ^ 2] || joined[h ^ 4]);
+            joined[h ^ 7] = open[h ^ 7] && (joined[h ^ 3] || joined[h ^ 5] || joined[h ^ 6]);
+            Vector3 at = lookup * S;
+            sb.Append("\n    What the picture blends here (the eight cells round the lookup point at ").Append(at.ToString("F1")).Append(", the shader's Blend")
+              .Append(walls != null ? "; each with the wall nearest it its own rays found" : "; Ray-Traced Light Cells off or not ready: no wall test").Append("):");
+            float sw = 0f, sl = 0f, nw = 0f, nl = 0f, aw = 0f, al = 0f;
+            for (int i = 0; i < 8; i++)
+            {
+                var o = new Vector3Int(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+                Vector3Int cl = corner + o;
+                float t = (o.x == 1 ? f.x : 1f - f.x) * (o.y == 1 ? f.y : 1f - f.y) * (o.z == 1 ? f.z : 1f - f.z);
+                sb.Append("\n      ").Append(i == h ? "HOME " : "").Append("centred ").Append((((Vector3)cl + Vector3.one * 0.5f) * S).ToString("F1")).Append(": ");
+                if (!open[i]) { sb.Append("dead (in geometry)"); continue; }
+                if (!joined[i]) { sb.Append("open, not joined to the home cell through open cells: left out"); continue; }
+                float a = load(cl, bx, 3), l = lin(cl);
+                bool fits = kind < 0f || (a < 0.8f) == (kind > 0.5f);
+                sb.Append(a < 0.8f ? "indoor " : "outdoor ").Append(SpotNumber(l)).Append(", filter weight ").Append(t.ToString("F2"));
+                if (!fits) sb.Append(", the other kind (counts as much as the surface sees its centre - not redone here)");
+                float wall = 1f;
+                if (walls != null && i != h) sb.Append("; ").Append(SpotWall(walls, cl, at, S, out wall));
+                bool storey = across != null && i != h && fits && t * wall > 0f && across(((Vector3)cl + Vector3.one * 0.5f) * S);
+                if (storey) sb.Append("; ANOTHER STOREY (a floor or ceiling in its column) or past the surface's own ceiling or floor: left out");
+                float wf = fits && !storey ? t : 0f;
+                nw += wf; nl += wf * l;
+                sw += wf * wall; sl += wf * wall * l;
+                if (!storey) { aw += t * wall; al += t * wall * l; }
+            }
+            sb.Append("\n    Blended: ").Append(SpotNumber(sl / Mathf.Max(sw, 1e-4f)));
+            if (walls != null) sb.Append(" (").Append(SpotNumber(nl / Mathf.Max(nw, 1e-4f))).Append(" without the walls)");
+            if (aw > sw + 1e-4f) sb.Append("; ").Append(SpotNumber(al / Mathf.Max(aw, 1e-4f))).Append(" if the surface saw every cell of the other kind");
+            sb.Append('.');
+        }
+
+        // One cell's wall as CellPlaneSees reads it: returns the text, sees = how much of the point it leaves the cell.
+        private static string SpotWall(ushort[][] walls, Vector3Int cell, Vector3 at, float S, out float sees)
+        {
+            sees = 1f;
+            ushort[] slice = walls[SpotMod(cell.z, NZ)];
+            int i = (SpotMod(cell.y, NY) * NX + SpotMod(cell.x, NX)) * 4;
+            float ex = Mathf.HalfToFloat(slice[i]) * 2f - 1f, ey = Mathf.HalfToFloat(slice[i + 1]) * 2f - 1f;
+            float d = Mathf.HalfToFloat(slice[i + 2]), stamp = Mathf.HalfToFloat(slice[i + 3]);
+            if (stamp < 0.5f) return "no wall stored (its rays have not been traced by hardware yet)";
+            if (Mathf.Abs(stamp - SpotLap(cell)) > 0.5f) return "the wall stored there is another cell's (not traced since the window moved): none";
+            if (d < 0f) return "no wall within reach of its rays";
+            var wn = new Vector3(ex, ey, 1f - Mathf.Abs(ex) - Mathf.Abs(ey));
+            float k = Mathf.Clamp01(-wn.z);
+            wn.x += wn.x >= 0f ? -k : k;
+            wn.y += wn.y >= 0f ? -k : k;
+            wn.Normalize();
+            float side = Vector3.Dot(at - ((Vector3)cell + Vector3.one * 0.5f) * S, wn) + d;
+            sees = Mathf.Clamp01(1f + side / (Mathf.Max(GiRtCells.PlaneSoft, 0.01f) * S));
+            return "its wall " + d.ToString("F2") + " m off its centre facing " + wn.ToString("F2") + ": the point is "
+                + (side >= 0f ? "in front of it" : (-side).ToString("F2") + " m behind it") + ", kept x" + sees.ToString("F2");
+        }
+
+        private static float SpotLap(Vector3Int cell)   // the shader's CellPlaneLap
+        {
+            int lx = Mathf.FloorToInt((cell.x + 0.5f) / NX), ly = Mathf.FloorToInt((cell.y + 0.5f) / NY), lz = Mathf.FloorToInt((cell.z + 0.5f) / NZ);
+            return 1f + ((lx & 15) | ((ly & 7) << 4) | ((lz & 15) << 7));
+        }
+
+        // How many of the volume's cells hold a wall from their own rays (the window as min has it).
+        private static string SpotWallCount(ushort[][] walls, Vector3Int min)
+        {
+            int traced = 0, withWall = 0, stale = 0;
+            for (int z = 0; z < NZ; z++)
+                for (int y = 0; y < NY; y++)
+                    for (int x = 0; x < NX; x++)
+                    {
+                        int i = (y * NX + x) * 4;
+                        float stamp = Mathf.HalfToFloat(walls[z][i + 3]);
+                        if (stamp < 0.5f) continue;
+                        var cell = new Vector3Int(min.x + SpotMod(x - min.x, NX), min.y + SpotMod(y - min.y, NY), min.z + SpotMod(z - min.z, NZ));
+                        if (Mathf.Abs(stamp - SpotLap(cell)) > 0.5f) { stale++; continue; }
+                        traced++;
+                        if (Mathf.HalfToFloat(walls[z][i + 2]) >= 0f) withWall++;
+                    }
+            return "Walls from the cells' own rays: " + traced + " of its " + (NX * NY * NZ) + " cells traced by hardware rays, " + withWall
+                + " of them with a wall within reach; " + stale + " hold another cell's (not traced since the window moved).";
+        }
+
         // The cells around the first point off the surface, three layers of 3 x 3.
-        private static void SpotCells(float S, Vector3Int min, Vector3 first, Vector3 n, System.Func<Vector3Int, int, int, float> load, System.Func<Vector3Int, int> lit,
+        private static void SpotCells(float S, Vector3 first, Vector3 n, System.Func<Vector3Int, int, int, float> load, System.Func<Vector3Int, int> lit,
             System.Func<Vector3, float, bool> held, Vector3Int home, bool taken, System.Text.StringBuilder sb)
         {
             Vector3Int qc = Fl3(first / S);
@@ -1204,9 +1847,12 @@ namespace TraceSix.Source
                 sb.Append(' ').Append((100f * rest * w[c]).ToString("F0")).Append("% by the ").Append(CellSize[c]).Append(" m volume,");
                 rest *= 1f - w[c];
             }
-            sb.Append(' ').Append((100f * rest).ToString("F0")).Append("% by the plain sky ambient.");
+            bool sealedSky = indoor && GiConfig.SealFar.Value;
+            sb.Append(' ').Append((100f * rest).ToString("F0")).Append(sealedSky ? "% dark (an indoor surface takes no sky light: Seal Far Interiors)." : "% by the plain sky ambient.");
             if (w[1] <= 0f && w[2] <= 0f && w[3] <= 0f && w[0] < 0.999f)
-                sb.Append(" (No coarse volume has a cell of its mark: the shader then takes any cell, finest volume first - not redone here.)");
+                sb.Append(sealedSky && !GiTest.IndoorAnyCell
+                    ? " (No coarse volume has a cell of its mark: Seal Far Interiors keeps this indoor surface dark there rather than take any cell.)"
+                    : " (No coarse volume has a cell of its mark: the shader then takes any cell, finest volume first - not redone here.)");
             sb.Append(" The view \"Show Which Probes Answer\" should agree (green / blue-green / yellow / red / blue, darker = ").Append(indoor ? "indoor: this one" : "indoor; this one is not").Append(").");
 
             sb.Append("\n  Voxels straight above and below the point (the finest volume holding each; coverage of 31):");
@@ -1222,6 +1868,31 @@ namespace TraceSix.Source
             }
             VoxelScene.Explain(new[] { p + n * 0.05f, p + Vector3.up, p + Vector3.up * 2f, p + Vector3.up * 3f, p + Vector3.up * 4f, p + Vector3.up * 6f }, sb);
             Plugin.MyLog.LogInfo(sb.ToString());
+        }
+
+        // The shader's OtherStorey ("Seal Far Interiors", an indoor surface's coarse cells): a cell whose own column, from its
+        // centre to the height of the mark's start, crosses a floor or ceiling is another storey. The surface's own floor and
+        // ceiling spare the cells between them the test; past them, the cell's first floor or ceiling up and down (its column
+        // as STATE / REFILL measure it into _GiStorey, here marched; a cell the GPU has not measured yet counts as another storey).
+        private const float HandBackMargin = 5f;                 // the shader's HANDBACK_MARGIN, in cells
+        private class Storey
+        {
+            public Vox vox;
+            public float refY, ceilY, floorY;
+            public void Begin() { }
+
+            public bool Across(Vector3 centre) => Why(centre) != null;
+
+            // null = the surface's storey; else why not (the shader's StoreyTest 1, or 2 = only if seen: Seen is not redone here)
+            public string Why(Vector3 centre)
+            {
+                if (centre.y <= ceilY && centre.y >= floorY) return null;
+                float rise = refY - centre.y;
+                float d = vox.SlabAlong(centre, rise >= 0f ? 1f : -1f, 64f);   // (UP_REACH)
+                if (d >= 0f && Mathf.Abs(rise) > Mathf.Max(d, 1e-3f)) return "ANOTHER STOREY (a floor or ceiling in its column)";
+                return GiTest.StoreyByColumn ? null : "PAST THE SURFACE'S OWN " + (centre.y > ceilY ? "CEILING" : "FLOOR")
+                    + " (none in its column; taken only if the surface sees its centre and nothing in front of it is nearer than a cell - not redone here, left out)";
+            }
         }
 
         // The voxel world as the shader reads it, from read-backs of the four volumes and of the 1 m and 2 m ones' faces.
@@ -1249,6 +1920,20 @@ namespace TraceSix.Source
             }
 
             public uint At(Vector3 p, out float vs) => At(p, out vs, out _, out _);
+
+            // The shader's Underground: nothing at all straight below p down to the bottom of the voxel world.
+            public bool Underground(Vector3 p)
+            {
+                float t = 0f;
+                for (int i = 0; i < 2000; i++)
+                {
+                    uint u = At(p - new Vector3(0f, t, 0f), out float vs, out _, out Vector3 q);
+                    if (u == uint.MaxValue) return true;
+                    if ((u & 0x3FFFFFFFu) != 0u) return false;
+                    t += (q.y - Mathf.Floor(q.y) + 1e-3f) * vs;
+                }
+                return false;
+            }
 
             // The shader's InAir, for a point at q in the 1 m or 2 m voxel u: clear of every face that covers half the
             // voxel or more? ahead = per axis, 1 where the faces a ray along d meets are in front of the point.
@@ -1294,7 +1979,7 @@ namespace TraceSix.Source
                 Vector3 ahead = Vector3.one;
                 Vector3Int v0 = default;
                 uint u0 = At(ro, out _, out int l0, out Vector3 q0);
-                masked = masked && l0 >= 0 && pos[l0] != null;
+                masked = masked && (l0 == 1 || l0 == 2) && pos[l0] != null;
                 if (masked)
                 {
                     v0 = Fl3(q0);
@@ -1304,7 +1989,8 @@ namespace TraceSix.Source
                 {
                     uint u = At(ro + d * t, out float vs, out int l, out Vector3 q);
                     if (u == uint.MaxValue) break;
-                    float o = Cover(u, d, masked && l == l0 && Fl3(q) == v0 ? ahead : Vector3.one);
+                    Vector3 axes = masked && l == l0 && Fl3(q) == v0 ? ahead : Vector3.one;
+                    float o = Cover(u, d, axes);
                     if (o > 0f)
                     {
                         run += 0.7f * o;
@@ -1316,8 +2002,100 @@ namespace TraceSix.Source
                 return trans * (1f - run);
             }
 
+            // What a surface facing n holds on each axis turned along d, as the voxelizer scores it (|n_axis / n_main|).
+            private static Vector3 OwnShare(Vector3 n, Vector3 d)
+            {
+                float main = Mathf.Max(Mathf.Max(Mathf.Abs(n.x), Mathf.Abs(n.y)), Mathf.Max(Mathf.Abs(n.z), 1e-4f));
+                return new Vector3(Mathf.Clamp01(n.x * Mathf.Sign(d.x)), Mathf.Clamp01(n.y * Mathf.Sign(d.y)), Mathf.Clamp01(n.z * Mathf.Sign(d.z))) / main;
+            }
+
+            private static Vector3 Floor3(Vector3 q) => new Vector3(Mathf.Floor(q.x), Mathf.Floor(q.y), Mathf.Floor(q.z));
+
             // "Something overhead": Through, 64 m straight up. cell = from a cell's centre (STATE), else from a point off a surface (KindAt).
             public float Up(Vector3 q, bool cell, out float stop) => Go(q, Vector3.up, 64f, 192, 0.02f, cell, out stop);
+
+            // The shader's SlabAlong: straight up (dir 1) or down (-1) from q, at most len metres, to the first floor or ceiling
+            // (a run of horizontal coverage reaching half, faces either way); -1 = none. In the voxel it starts in (each
+            // volume's first) and the one it ends in, only the faces between its start and its end count.
+            public float SlabAlong(Vector3 q, float dir, float len)
+            {
+                float run = 0f, t = 0f;
+                int prev = -1;
+                for (int i = 0; i < 192 && t < len; i++)
+                {
+                    uint u = At(q + Vector3.up * (dir * t), out float vs, out int l, out Vector3 c);
+                    if (u == uint.MaxValue) break;
+                    float under = ((u >> 20) & 31) / 31f, over = ((u >> 5) & 31) / 31f;
+                    float h = c.y - Mathf.Floor(c.y), hEnd = h + dir * (len - t) / vs;
+                    bool first = l != prev, ends = dir > 0f ? hEnd < 1f : hEnd > 0f;
+                    if ((first || ends) && pos[l] != null)
+                    {
+                        uint pu = pos[l](Fl3(c));
+                        if (pu != uint.MaxValue)
+                        {
+                            float pf = ((pu >> 5) & 31) / 31f, pb = ((pu >> 20) & 31) / 31f;
+                            float lo = dir > 0f ? (first ? h : -1f) : (ends ? hEnd : -1f), hi = dir > 0f ? (ends ? hEnd : 2f) : (first ? h : 2f);
+                            if (pb <= lo || pb >= hi) under = 0f;
+                            if (pf <= lo || pf >= hi) over = 0f;
+                        }
+                    }
+                    prev = l;
+                    float o = Mathf.Max(under, over);
+                    if (o > 0f)
+                    {
+                        run += o;
+                        if (run >= 0.5f) return t;
+                    }
+                    else run = 0f;
+                    t += ((dir > 0f ? Mathf.Floor(c.y) + 1f - c.y : c.y - Mathf.Floor(c.y)) + 1e-3f) * vs;
+                }
+                return -1f;
+            }
+
+            // The shader's UpVoxels (KindAt): straight up voxel by voxel, each counted once and whole, faces either way;
+            // in the first voxel of each volume only faces above the point; in a voxel the surface's own plane runs
+            // through (n, ownOff = how far q sits off it), its own share of up is taken off. by = the covered voxels of
+            // the run that stopped it, or the most covered one it passed.
+            public float UpVoxels(Vector3 q, Vector3 n, float ownOff, out float stop, out string by)
+            {
+                float ownReach = Mathf.Abs(n.x) + Mathf.Abs(n.y) + Mathf.Abs(n.z);
+                float ownShare = OwnShare(n, Vector3.up).y;
+                float run = 0f, trans = 1f, t = 0f, most = 0f;
+                int prev = -1;
+                stop = -1f;
+                by = null;
+                string runBy = null;
+                for (int i = 0; i < 192 && t < 64f && trans >= 0.02f; i++)
+                {
+                    uint u = At(q + Vector3.up * t, out float vs, out int l, out Vector3 c);
+                    if (u == uint.MaxValue) break;
+                    float under = ((u >> 20) & 31) / 31f, over = ((u >> 5) & 31) / 31f;
+                    if (l != prev && pos[l] != null)
+                    {
+                        uint pu = pos[l](Fl3(c));
+                        float h = c.y - Mathf.Floor(c.y);
+                        if (pu != uint.MaxValue && ((pu >> 20) & 31) / 31f <= h) under = 0f;
+                        if (pu != uint.MaxValue && ((pu >> 5) & 31) / 31f <= h) over = 0f;
+                    }
+                    prev = l;
+                    Vector3 toCentre = (Floor3(c) + Vector3.one * 0.5f - c) * vs + Vector3.up * t;
+                    bool inOwn = Mathf.Abs(ownOff + Vector3.Dot(toCentre, n)) <= 0.5f * vs * ownReach;
+                    float o = Mathf.Max(under, inOwn ? over - ownShare : over);
+                    if (o > 0f)
+                    {
+                        string here = "a " + vs + " m voxel " + t.ToString("F1") + " m up covered " + (100f * o).ToString("F0") + "%: facing down "
+                            + ((u >> 20) & 31) + ", up " + ((u >> 5) & 31) + " of 31"
+                            + (inOwn && ownShare > 0f ? " (the surface's own " + (100f * ownShare).ToString("F0") + "% of up taken off)" : "");
+                        runBy = runBy == null ? here : runBy + "; " + here;
+                        run += o;
+                        if (run >= 0.5f) { stop = t; by = runBy; return 0f; }
+                        if (o > most) { most = o; by = "passed " + here; }
+                    }
+                    else { trans *= 1f - run; run = 0f; runBy = null; }
+                    t += (Mathf.Floor(c.y) + 1f + 1e-3f - c.y) * vs;
+                }
+                return trans * (1f - run);
+            }
 
             // How much sky a cell centred here sees: 256 rays as a cell shoots them (CellRay's March). Every ray
             // that gets out through the voxels is then sent through the game's own collision: nothing in its
@@ -1374,6 +2152,7 @@ namespace TraceSix.Source
             {
                 uint u = At(centre, out float vs, out int level, out Vector3 q);
                 if (u == uint.MaxValue) return "dead (outside the voxels)";
+                if (GiConfig.SealFar.Value && Underground(centre)) return "dead (under the map: nothing below it)";
                 if (pos[level] != null)
                     return InAir(level, u, q, Vector3.zero, out _, out string why) ? "dead (yet in the air by the " + vs + " m voxels as they are now)" : "dead (" + vs + " m voxel: " + why + ")";
                 string[] axis = { "+x", "+y", "+z", "-x", "-y", "-z" };
@@ -1388,13 +2167,6 @@ namespace TraceSix.Source
         }
 
         private static Vector3Int Fl3(Vector3 v) => new Vector3Int(Mathf.FloorToInt(v.x), Mathf.FloorToInt(v.y), Mathf.FloorToInt(v.z));
-
-        // Stored linear light -> the game's kind of number, x1000.
-        private static string Show(Unity.Collections.NativeArray<ushort> px, int i)
-        {
-            float lin = (Mathf.HalfToFloat(px[i]) + Mathf.HalfToFloat(px[i + 1]) + Mathf.HalfToFloat(px[i + 2])) / (3f * Store);
-            return Mathf.RoundToInt(Mathf.Pow(Mathf.Max(lin, 0f), 1f / 2.2f) * 1000f).ToString();
-        }
 
         private static string VoxText(uint u)
         {
@@ -1714,7 +2486,6 @@ namespace TraceSix.Source
         // The cost test: the shader asked no interior volume at all (every lookup beyond the 0.5 m cells asks
         // each of them in turn), or all of them again.
         public static void AskIndoor(bool on) => Shader.SetGlobalFloat("_GiIndoorCount", on ? _indoorCount : 0);
-        public static int IndoorCount => _indoorCount;
 
         private static void PickIndoor(Vector3 cam)
         {
@@ -1753,7 +2524,7 @@ namespace TraceSix.Source
         // touches it, as a run in one list. A point inside a volume is inside that volume's bounds, so the
         // volume is in its square's list: the shader asks only those and gets what asking all of them gives.
         // Checked here on the CPU when the raid loads, on points inside every volume and all over the grid;
-        // one differing answer and the grid is left out (the shader then asks every volume, as before 0.24.27).
+        // one differing answer and the grid is left out (the shader then asks every volume).
         private const int GridN = 128, ListW = 256, ListMaxRows = 2048;
         private static Texture2D _indoorGrid, _indoorList;
         private static Vector4 _gridA, _gridB;
@@ -1909,7 +2680,7 @@ namespace TraceSix.Source
         // then tenths). Tools/gisix/roomscan.py does the same on the game's files, map by map.
         // The game keeps these meshes on the GPU only (not readable), so they are read back from there. Anything
         // unexpected - no buffer, another vertex format, positions that do not fit the mesh's bounds - and the
-        // mesh counts as one box, as before 0.24.30; so does a mesh of one piece, one with a loose sheet among
+        // mesh counts as one box; so does a mesh of one piece, one with a loose sheet among
         // its pieces, or one whose pieces fill its box anyway.
         private static bool ReadMesh(Mesh mesh, out Vector3[] v, out int[] tri, out string why)
         {
@@ -2328,7 +3099,6 @@ namespace TraceSix.Source
         private static string Display(double stored) => System.Math.Pow(System.Math.Max(stored, 0.0) / Store, 1.0 / 2.2).ToString("F3");
 
         // The game's ambient for a surface facing straight up, as its ambient pass computes it.
-        internal static Vector3 SkyUp() => SkyAmbientUp();
         private static Vector3 SkyAmbientUp()
         {
             Vector4 ar = GiSkyAmbient.Packed(0), ag = GiSkyAmbient.Packed(1), ab = GiSkyAmbient.Packed(2), sc = GiSkyAmbient.Packed(6);

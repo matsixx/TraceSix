@@ -1,3 +1,11 @@
+// TraceSix - global illumination for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
@@ -10,7 +18,7 @@ namespace TraceSix.Source
     // opacity (how much of the voxel is covered by surfaces facing each of the six axis directions) and colour.
     // All but the 8 m one have a third: where in the voxel the surfaces facing each way sit (0.5 m: what the
     // light lookup steps off; 1 m and 2 m: which side of a floor or wall a light cell's centre is on).
-    // The 1 m one (0.22.0) is there for what lies 25 - 50 m out: the 1 m light cells reach that far, and through
+    // The 1 m one is there for what lies 25 - 50 m out: the 1 m light cells reach that far, and through
     // 2 m voxels a room or a corridor is a few voxels of mostly wall. A setting: "One-Metre Voxels".
     //
     // The game's meshes cannot be read on the CPU (recon: 8,547 of 8,886 are GPU-only), so a volume is built
@@ -28,7 +36,7 @@ namespace TraceSix.Source
         public const int Levels = 4;
         private const int Px = 4;                // raster pixels per voxel: 16 fragments = one fully covered voxel face
         private const int Slices = 16;           // scratch slices per voxel slice (the shader's SL): 128 x 16 = 2048, the most a 3D texture may have
-        private const int GlowSlices = 4;        // (0.24.155) the glow's scratch, a texture of its own (the shader's GL)
+        private const int GlowSlices = 5;        // the glow's scratch, a texture of its own (the shader's GL, the cloth count in it)
         private const int PassOpacity = 2, PassColour = 3, PassFaces = 4, PassOccA = 5, PassOccB = 6, PassNormals = 7;
         private const int OccA = Res / 4, OccB = Res / 16;   // blocks of 4 and of 16 voxels a side
         public static readonly float[] VoxelSize = { 0.5f, 1f, 2f, 8f };
@@ -41,7 +49,7 @@ namespace TraceSix.Source
             public Bounds bounds;
             public float ext;        // largest side, metres
             public Material[] src;   // the game's material per submesh; null = not a solid surface
-            public Material[] glass; // (0.24.117) the glass per submesh (GiGlass.InScene): the ray tracing's only, see-through; null = none
+            public Material[] glass; // the glass per submesh (GiGlass.InScene): the ray tracing's only, see-through; null = none
             public bool near, far;   // drawn into the fine volume / into the coarser ones
             public bool fixture;     // part of a lamp's own fixture (_lampIds)
             public int lod;          // its level in its LOD group, -1 = not in one
@@ -50,8 +58,8 @@ namespace TraceSix.Source
             public Matrix4x4 seen;   // ... and at the last look (still swinging?)
             public bool swinging;    // ... left out of the fine volume until the doors near the camera are still
             public int index;        // its place in _cands and _boxes
-            public MeshRenderer r;   // (0.24.98) its renderer: "Sun Shadow Mode" = RayTracedWorld switches its game shadow off
-            public bool glow;        // (0.24.155) its glowing materials give light (GiEmission.Allowed)
+            public MeshRenderer r;   // its renderer: "Sun Shadow Mode" = RayTracedWorld switches its game shadow off
+            public bool glow;        // its glowing materials give light (GiEmission.Allowed)
         }
 
         // The candidates' boxes, flat, for the scan a rebuild starts with (going through the ~77k Cand objects
@@ -65,7 +73,8 @@ namespace TraceSix.Source
         {
             public RenderTexture vol, col;       // opacity, colour
             public RenderTexture faces;          // where in the voxel each facing's surface sits
-            public RenderTexture glow;           // (0.24.155) the voxel's glow (TraceSixVoxelize EMISSION)
+            public RenderTexture glow;           // the voxel's glow (TraceSixVoxelize EMISSION)
+            public RenderTexture glass;          // the see-through glass's hue (TraceSixVoxelize GLASSVOX; made while GiGlass is Active)
             public RenderTexture occA, occB;     // which blocks of 4 / of 16 voxels hold anything (rays skip the rest)
             public Vector3 origin, nextOrigin;   // minimum corner
             public bool valid;
@@ -83,10 +92,9 @@ namespace TraceSix.Source
         // these lights cast no shadows. Interchange's hanging lamp 'shopping_mall_angle_lamp_lum_ceiling' is a
         // 5.2 x 2.4 m panel with its spot 1.5 - 2 m ABOVE the panel, pointing down. In the voxels the panel was
         // solid: its top caught the lamp from 1.5 m and bounced it onto the ceiling, and the floor beneath lay in
-        // the panel's shadow - "these ceiling lights cast light the wrong way" (his press: 75 % of that
-        // ceiling's light from a lamp-lit flat top 1.15 m under it). On that map 45 fixtures have a spot
+        // the panel's shadow (75 % of that ceiling's light came from a lamp-lit flat top 1.15 m under it). On that map 45 fixtures have a spot
         // whose beam crosses its own meshes (Tools/gisix: lampsnear.py, rendnear.py), and the lamp housing lit
-        // by its own bulb from 10 cm (0.24.9) is the same thing in small.
+        // by its own bulb from 10 cm is the same thing in small.
         //   What goes: of 1285 fixtures there 497 have meshes, half of them under 2.2 m, the largest 14.8 m (a
         // hanging truss, a lamp post). No wall, floor or roof is under a LampController.
         private static readonly HashSet<int> _lampIds = new HashSet<int>();
@@ -100,11 +108,57 @@ namespace TraceSix.Source
         private static float _doorLookAt, _doorRestAt;
         private static Vector3 _doorAt;        // a door that has moved since the fine volume was built
         private static bool _rbForDoor;        // the rebuild under way is for it
-        private static int _doorRebuilds, _doorsOut;   // _doorsOut: door parts with swinging set
+        private static int _doorsOut;   // _doorsOut: door parts with swinging set
         private static bool _collected, _collecting;
         private static readonly Level[] _lv = { new Level(), new Level(), new Level(), new Level() };
+
+        // "Fine Voxel AO": copies of what is solid round the camera, per voxel how much of its face across each axis the surfaces
+        // facing +x +y +z (p) and -x -y -z (n) cover, each + coarser copies made from it (AODOWN). Cascades 0 (12.5 cm) and 1
+        // (25 cm) are drawn through the same queue, scratch and mesh pass as the light's volumes (rebuild slots AoLevel + 0 / 1);
+        // cascade 2 is read from the light's own 0.5 m OPACITY volume (AOFROMVOL) each time that is built. GISixFineAo.cginc
+        // traces cones through them in the picture passes.
+        public const int AoLevel = Levels;              // cascade 0's number in the rebuild queue (_rbLevel); cascade 1 = AoLevel + 1
+        public const int AoCascades = 3, AoDrawn = 2;   // the first AoDrawn are drawn from meshes
+        private static readonly float[] AoVoxel = { 0.125f, 0.25f, 0.5f };   // m; 2 = VoxelSize[0]
+        private static readonly int[] AoCopies = { 4, 3, 2 };   // each down to 1 m (the shader takes the same samples in each)
+        public static float AoSlack = 0.125f;           // a drawn cascade is rebuilt once the camera is this share of its width from its centre (2 m / 4 m)
+        public static float AoLead = 0.5f;              // s of the camera's movement a new copy is centred ahead by
+        public static float AoMargin = 1.6f;            // m inside a cascade's sides where its AO starts (its cones' reach)
+        public static float[] AoFadeLength = { 1f, 2f, 4f };   // m each fades in over from there (into the next out; the last to none)
+        private sealed class AoCascade
+        {
+            public readonly Level lv = new Level();
+            public RenderTexture[] p, n;
+            public bool dirty;                          // a door moved: rebuilt with it where it is
+            public float fromStamp = -1f;               // cascade 2: the light volume build it was read from
+            public int builds;
+        }
+        private static readonly AoCascade[] _aoc = { new AoCascade(), new AoCascade(), new AoCascade() };
+        private static RenderTexture _aoNone;
+        private static CommandBuffer _aoCb;
+        private static int _passAoVox = -1, _passAoDown = -1, _passAoFromVol = -1;
+        private static Vector3 _aoLastCam, _aoVel;
+        private static float _aoLastTime;
+        private static readonly int IdAoBox = Shader.PropertyToID("_GiAoBox"), IdAoFade = Shader.PropertyToID("_GiAoFade"),
+            IdAoParams = Shader.PropertyToID("_GiAoParams"), IdAoSign = Shader.PropertyToID("_GiAoSign"), IdAoRead = Shader.PropertyToID("_GiAoRead"),
+            IdAoVolRead = Shader.PropertyToID("_GiAoVolRead");
+        private static readonly int[] IdAoBoxes = { Shader.PropertyToID("_GiAoBox0"), Shader.PropertyToID("_GiAoBox1"), Shader.PropertyToID("_GiAoBox2") };
+        private static readonly int[] IdAoFades = { Shader.PropertyToID("_GiAoFade0"), Shader.PropertyToID("_GiAoFade1"), Shader.PropertyToID("_GiAoFade2") };
+        private static int IdAoTex(int cascade, bool negative, int copy) => _idAoTex[cascade * 8 + (negative ? 4 : 0) + copy];
+        private static readonly int[] _idAoTex = MakeAoTexIds();
+        private static int[] MakeAoTexIds()
+        {
+            var ids = new int[AoCascades * 8];
+            for (int c = 0; c < AoCascades; c++)
+                for (int m = 0; m < 4; m++)
+                {
+                    ids[c * 8 + m] = Shader.PropertyToID("_GiAo" + c + "P" + m);
+                    ids[c * 8 + 4 + m] = Shader.PropertyToID("_GiAo" + c + "N" + m);
+                }
+            return ids;
+        }
         private static RenderTexture _accum, _dummy;
-        private static RenderTexture _accumGlow; // (0.24.155) the glow's scratch (TraceSixVoxelize: _GiAccumGlow, u2)
+        private static RenderTexture _accumGlow; // the glow's scratch (TraceSixVoxelize: _GiAccumGlow, u2)
         private static Material _passMat;
         private static CommandBuffer _cb;
         private static readonly Dictionary<int, Material> _voxMats = new Dictionary<int, Material>();
@@ -114,6 +168,7 @@ namespace TraceSix.Source
         private static int _layerCulling = -2, _layerHighPoly = -2, _layerSky = -2;
         private static int _nHighPoly;       // meshes taken from the 'HighPolyCollider' layer
         private static int _nCullIn, _nStandIn;   // taken from the 'CullingMask' layer / left out there as far-view stand-ins
+        private static int _layerLowPoly = -2, _layerClearCollider = -2, _nDrawnOnly;   // the collision layers' drawn meshes
         private static readonly HashSet<int> _standIns = new HashSet<int>();
         // What the collection kept and dropped, for the log.
         private static int _nPlain, _nPaint, _nDecal, _nUntexturedMeshes, _nGlass, _nCullLayer, _nCullLayerTextured, _nTintOnly;
@@ -159,7 +214,11 @@ namespace TraceSix.Source
         private static readonly int[] IdCol = { Shader.PropertyToID("_GiVoxCol0"), Shader.PropertyToID("_GiVoxCol1"), Shader.PropertyToID("_GiVoxCol2"), Shader.PropertyToID("_GiVoxCol3") };
         private static readonly int[] IdOrg = { Shader.PropertyToID("_GiVoxOrigin0"), Shader.PropertyToID("_GiVoxOrigin1"), Shader.PropertyToID("_GiVoxOrigin2"), Shader.PropertyToID("_GiVoxOrigin3") };
         private static readonly int[] IdGlow = { Shader.PropertyToID("_GiVoxEmit0"), Shader.PropertyToID("_GiVoxEmit1"), Shader.PropertyToID("_GiVoxEmit2"), Shader.PropertyToID("_GiVoxEmit3") };
-        private static int _passGlow = -1;   // (0.24.155) TraceSixVoxelize EMISSION
+        private static readonly int[] IdGlass = { Shader.PropertyToID("_GiVoxGlass0"), Shader.PropertyToID("_GiVoxGlass1"), Shader.PropertyToID("_GiVoxGlass2"), Shader.PropertyToID("_GiVoxGlass3") };
+        private static readonly int IdGlassOn = Shader.PropertyToID("_GiVoxGlassOn");
+        private static int _passGlass = -1;  // TraceSixVoxelize GLASSVOX
+        private static RenderTexture _accumGlass;   // the glass's scratch (TraceSixVoxelize: _GiAccumGlass, u3)
+        private static int _passGlow = -1;   // TraceSixVoxelize EMISSION
         private static int _nGlowPlain;      // glowing materials with no colour texture, taken for their glow (Factory's window slabs)
 
         // What the last Tick did, for the frame-spike log. Only filled with Debug Log on.
@@ -178,7 +237,11 @@ namespace TraceSix.Source
             }
         }
         private static bool InUse(int l) => l != Mid || GiConfig.MidVoxels.Value;
-        public static bool LevelInUse(int l) => InUse(l);
+        // Fine Voxel AO: wanted while the voxel light lights the picture (under the ray-traced light only in its split view).
+        private static bool AoWanted => GiConfig.FineAo.Value && GiConfig.FineAoStrength.Value > 0f && !GiTest.NoFineAo
+            && _passAoVox >= 0 && _passAoDown >= 0 && (!GiRt.Applying || GiConfig.RtView.Value == RtViewMode.Split);
+        // ... and a cascade is built: the picture passes trace it (GiCamera tells AOSix).
+        public static bool FineAoOn => AoWanted && (_aoc[0].lv.valid || _aoc[1].lv.valid || _aoc[2].lv.valid);
 
         // New raid: the old map's meshes are gone.
         // How many meshes the last read of the map found (GiRaid: a map read too early - still loading - is read again).
@@ -187,6 +250,9 @@ namespace TraceSix.Source
         public static void Reset()
         {
             GiSunWorld.Forget(true);   // (its list is of these meshes)
+            GiCloth.Clear();
+            GiGameGlass.Clear();   // the game's coloured glass: the setting read for the raid
+            GiRtGameGlassRefl.Clear();
             _cands.Clear();
             _boxCount = 0;
             _doors.Clear();
@@ -196,19 +262,20 @@ namespace TraceSix.Source
             _replacedRoads.Clear();
             _nReplacedRoads = 0;
             _taken.Clear();
-            _doorRebuilds = _doorsOut = 0;
+            _doorsOut = 0;
             _rbForDoor = false;
             _holes.Clear();
             _holesMost = 0;
             _collected = false;
             _rbLevel = -1;
+            FreeScratch();
             _rbList.Clear();
             _builds = 0;
             _blackColors = 0;
             _nPlain = _nPaint = _nDecal = _nUntexturedMeshes = _nGlass = _nCullLayer = _nCullLayerTextured = _nGlowPlain = _nTintOnly = 0;
             _tintOnlyShaders.Clear();
             _nCulledIn = 0;
-            _nHighPoly = _nCullIn = _nStandIn = 0;
+            _nHighPoly = _nCullIn = _nStandIn = _nDrawnOnly = 0;
             _standIns.Clear();
             _untexturedShaders.Clear();
             _cullLayerShaders.Clear();
@@ -222,6 +289,14 @@ namespace TraceSix.Source
                 _lv[l].valid = false;
                 Shader.SetGlobalVector(IdOrg[l], Vector4.zero);   // w = 0: "not built" for every reader
             }
+            foreach (AoCascade c in _aoc)
+            {
+                c.lv.valid = c.dirty = false;
+                c.fromStamp = -1f;
+                c.builds = 0;
+            }
+            _aoLastTime = 0f;
+            SetAoBoxes(false);
         }
 
         //--- what gets voxelised ---------------------------------------------------------------------------
@@ -234,10 +309,11 @@ namespace TraceSix.Source
                 if (k.near && k.mesh != null) each(k.mesh, k.door != null ? k.door.localToWorldMatrix : k.l2w, k.src, k.glass, k.fixture, k.door, k.r, k.glow);
         }
 
-        // (0.24.98) for GiSunWorld: the layers of the visible world, and the far-view stand-ins (left out of the voxels and
+        // for GiSunWorld: the layers of the visible world, and the far-view stand-ins (left out of the voxels and
         // the ray tracing: the full-detail meshes they stand in for are in)
         internal static bool IsWorldLayer(int layer) => WorldLayer(layer);
-        // (0.24.121) for GiGlass: part of the map (not gear, loot or a player) - on the visible world's layers and in the level
+        internal static bool IsDrawnOnlyLayer(int layer) => DrawnOnlyLayer(layer);
+        // for GiGlass: part of the map (not gear, loot or a player) - on the visible world's layers and in the level
         internal static bool IsMapGeometry(GameObject go)
         {
             if (_layerCulling == -2) _layerCulling = LayerMask.NameToLayer("CullingMask");
@@ -250,10 +326,10 @@ namespace TraceSix.Source
         internal static bool Collecting => _collecting;
 
         // One pass over the scene, spread over frames. Per LOD group the full-detail level, for every volume:
-        // a simpler level may lack what stops the light. (Up to 0.15.1 the coarser volumes took the second level
-        // of three or more. Interchange's OLI hall had a solid roof in the 0.5 m voxels and none in the 2 m ones:
-        // beyond the fine volume the hall was lit as if open to the sky, until the fine volume reached it.)
-        // "Coarse Voxels From Full Detail" off = as before. Plus every mesh that has no LOD group.
+        // a simpler level may lack what stops the light. (From the second level of three or more, Interchange's
+        // OLI hall has a solid roof in the 0.5 m voxels and none in the 2 m ones: beyond the fine volume the hall is lit
+        // as if open to the sky, until the fine volume reaches it.)
+        // "Coarse Voxels From Full Detail" off = that second level. Plus every mesh that has no LOD group.
         public static IEnumerator Collect()
         {
             if (_collecting) yield break;
@@ -320,7 +396,8 @@ namespace TraceSix.Source
                                                : "they are left out of the voxel world, so a lamp neither lights nor is hidden by its own fixture."));
             Plugin.LogDetail("[TraceSix] Voxel sources: " + _cands.Count + " meshes (" + groups + " LOD groups: " + (GiConfig.CoarseFull.Value ? "full detail for every volume" : "full detail for the fine volume, a simpler level for the others") + "), collected in "
                 + ((Time.realtimeSinceStartup - t0) * 1000f).ToString("F0") + " ms of wall time. " + _nCulledIn
-                + " of them were switched off by the game's culling at this moment. " + _nHighPoly + " are on the 'HighPolyCollider' layer (visible geometry that is also collision: taken since 0.15.6).");
+                + " of them were switched off by the game's culling at this moment. " + _nHighPoly + " are on the 'HighPolyCollider' layer (visible geometry that is also collision), "
+                + _nDrawnOnly + " drawn meshes on the 'LowPolyCollider' / 'TransparentCollider' layers (concertina wire, grates).");
             Plugin.LogDetail("[TraceSix] Source materials (per submesh): plain " + _nPlain + ", painted 3-layer " + _nPaint + ", painted decal " + _nDecal
                 + ", glowing with no colour texture (taken for their glow) " + _nGlowPlain + ", no colour texture (taken by their colour) " + _nTintOnly
                 + " [" + Top(_tintOnlyShaders, 8) + "]. Skipped: " + _nUntexturedMeshes + " never-drawn helpers with no colour texture [" + Top(_untexturedShaders, 8) + "], " + _nGlass + " glass. '"
@@ -328,6 +405,9 @@ namespace TraceSix.Source
                 + (GiConfig.CullLayer.Value ? _nCullIn + " of them voxelised" : "none voxelised (Voxelise Culling-Layer Geometry is off)")
                 + ", " + _nStandIn + " left out as far-view stand-ins (" + _standIns.Count + " such meshes in the map), "
                 + _nReplacedRoads + " left out as roads the game draws as generated pieces (" + _replacedRoads.Count + " such roads in the map).");
+            GiCloth.Report();
+            GiGameGlass.Build();
+            GiRtGameGlassRefl.Build();
         }
 
         private static void FindReplacedRoads()
@@ -412,12 +492,24 @@ namespace TraceSix.Source
         }
 
         // The layers whose meshes are the visible world.
-        // (1.0.0) 'Sky' too: Ground Zero keeps whole towers and the window shells of others there (Frontier_Tower_01_LOD0,
-        // background_04_Tower_Imposters_LOD0 - his Log Surface Ahead), while their shadow-only stand-ins sit on Default: left
+        // 'Sky' too: Ground Zero keeps whole towers and the window shells of others there (Frontier_Tower_01_LOD0,
+        // background_04_Tower_Imposters_LOD0), while their shadow-only stand-ins sit on Default: left
         // out, RayTracedWorld took the stand-ins' shadow away and nothing cast one. The sky dome, rain and TOD's sky pieces on
         // that layer fail the size limit (Add) or the solid test.
         private static bool WorldLayer(int layer) => layer == 0 || layer == 11 || layer == _layerSky || (layer == _layerHighPoly && GiConfig.ColliderLayer.Value)
             || (layer == _layerCulling && GiConfig.CullLayer.Value);
+
+        // collision layers holding a few real, drawn surfaces: Customs' concertina wire on the walls (Spiral_bruno_01,
+        // 'LowPolyCollider'), a trolley's grate ('TransparentCollider'). Left out, they kept the game's sun shadow over the rays'.
+        // Taken only when drawn, casting a shadow and textured (any texture: Reserve's rocks there, MK4/Rock, have no _MainTex):
+        // the rest of those layers is collision helpers, switched off (tree trunk cylinders, blocker cubes), or untextured
+        // debug meshes (Shoreline's AI_debug_low, Default-Material).
+        private static bool DrawnOnlyLayer(int layer)
+        {
+            if (_layerLowPoly == -2) _layerLowPoly = LayerMask.NameToLayer("LowPolyCollider");
+            if (_layerClearCollider == -2) _layerClearCollider = LayerMask.NameToLayer("TransparentCollider");
+            return (layer == _layerLowPoly || layer == _layerClearCollider) && layer >= 0 && !WorldLayer(layer);
+        }
 
         private static void Add(MeshRenderer r, List<Material> mats, bool near, bool far, int lod)
         {
@@ -449,7 +541,8 @@ namespace TraceSix.Source
                 }
                 if (_standIns.Contains(r.GetInstanceID())) { _nStandIn++; return; }
             }
-            if (!WorldLayer(layer)) return;
+            bool drawnOnly = DrawnOnlyLayer(layer);
+            if (!WorldLayer(layer) && !drawnOnly) return;
             MeshFilter mf = r.GetComponent<MeshFilter>();
             Mesh mesh = mf != null ? mf.sharedMesh : null;
             if (mesh == null) return;
@@ -458,25 +551,35 @@ namespace TraceSix.Source
             // From the mesh, not Renderer.bounds: a renderer the culling has switched off may not report them.
             Matrix4x4 l2w = r.localToWorldMatrix;
             Bounds b = TransformBounds(mesh.bounds, l2w);
-            // (0.24.155) its glowing materials give light: not a lamp's own fixture, no game light on it (GiEmission)
+            // its glowing materials give light: not a lamp's own fixture, no game light on it (GiEmission)
             bool isFixture = _lampIds.Contains(r.GetInstanceID());
             bool glow = GiEmission.Allowed(r, mats, count, b, isFixture, near);
-            // (1.0.0) drawn = seen in the picture: not a shadow-only caster, and enabled (or disabled only by the game's culling).
+            // drawn = seen in the picture: not a shadow-only caster, and enabled (or disabled only by the game's culling).
             // The enabled test IS needed: without it ~950 never-drawn textureless meshes went into the ray-traced scene and the
-            // view rays hit them where nothing is seen (his screenshot: magenta over empty street).
+            // view rays hit them where nothing is seen.
             bool drawn = r.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly && (r.enabled || GiCulling.Culls(r));
+            if (drawnOnly && (!drawn || r.shadowCastingMode == UnityEngine.Rendering.ShadowCastingMode.Off)) return;
             Material[] src = null, glass = null;
             for (int i = 0; i < count; i++)
             {
-                // (0.24.139) the see-through glass (GiGlass) is not Solid: in neither the voxels nor the ray-traced scene (0.24.117 -
-                // 0.24.138 put it in the latter, see-through, only to tint the sun's light: "Sunlight Through Glass Is Tinted", removed)
-                if (!Solid(mats[i])) continue;
+                // The see-through glass (GiGlass) is not Solid: not in the voxels, but in the ray-traced scene as see-through
+                // geometry - every ray passes it, the sun's takes its colour ("Tinted Sunlight Through Glass")
+                if (!Solid(mats[i]))
+                {
+                    // the game's own coloured glass the same way (GiGameGlass); its finest detail into the glass sun map
+                    bool game = !GiGlass.SeeThrough(mats[i]) && GiGameGlass.Takes(mats[i]);
+                    if (game || GiGlass.SeeThrough(mats[i])) { if (glass == null) glass = new Material[count]; glass[i] = mats[i]; }
+                    if (game && near && drawn) GiGameGlass.Consider(r, i, mats[i]);
+                    if (near && drawn) GiRtGameGlassRefl.Consider(r, i, mats[i]);   // the window glass's mirror rays
+                    continue;
+                }
                 int kind = Kind(mats[i]);
+                if (drawnOnly && kind == 0 && !Textured(mats[i])) continue;
                 if (kind == 0 && glow && GiEmission.Of(mats[i]) != null)
-                    _nGlowPlain++;   // (0.24.155) no colour texture, but it glows: taken (its colour = its tint)
+                    _nGlowPlain++;   // no colour texture, but it glows: taken (its colour = its tint)
                 else if (kind == 0 && drawn)
                 {
-                    // (1.0.0) No colour texture but drawn: a real surface coloured by its tint alone - Ground Zero's glass-facade
+                    // No colour texture but drawn: a real surface coloured by its tint alone - Ground Zero's glass-facade
                     // towers (p0/Reflective/Bumped Specular SMap: the look is all reflection), untextured Standard props, rocks.
                     // Left out (as up to now), they were missing from the voxels and the ray-traced scene: no ray-traced
                     // shadow, and under RayTracedWorld none at all once their shadow-only stand-ins were taken out.
@@ -499,9 +602,11 @@ namespace TraceSix.Source
             float ext = Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z));
             if (ext < 0.25f || ext > 3000f) return;
             var cand = new Cand { mesh = mesh, l2w = l2w, bounds = b, ext = ext, src = src, glass = glass, near = near, far = far, lod = lod, fixture = isFixture, r = r, glow = glow };
+            if (drawn) GiCloth.Consider(r, src);   // the cloth that glows where the sun comes through
             _cands.Add(cand);
             if (layer == _layerHighPoly) _nHighPoly++;
             if (layer == _layerCulling) _nCullIn++;
+            if (drawnOnly) _nDrawnOnly++;
             if (!go.activeInHierarchy) _nCulledIn++;
             _taken.TryGetValue(r.GetInstanceID(), out int was);
             _taken[r.GetInstanceID()] = was | (near ? 1 : 0) | (far ? 2 : 0);
@@ -542,15 +647,37 @@ namespace TraceSix.Source
         internal static bool Cutout(Material m)
         {
             string n = m.shader != null ? m.shader.name : "";
-            return m.renderQueue >= 2450 || n.Contains("Cutout") || n.Contains("SpeedTree") || n.Contains("Cutoff");
+            // SpeedTree alpha-tests only its leaves and fronds (queued 2450+ by the game); its bark is opaque and the bark's alpha
+            // is not coverage (Lighthouse's NorwaySpruceBark is under the cutoff on 83% of its texels: trunks were cut away)
+            if (n.Contains("SpeedTree"))
+                return m.renderQueue >= 2450 || m.IsKeywordEnabled("GEOM_TYPE_FROND") || m.IsKeywordEnabled("GEOM_TYPE_LEAF")
+                       || m.IsKeywordEnabled("GEOM_TYPE_FACING_LEAF");
+            if (n.StartsWith("Cloth/")) return ClothCut(m);
+            return m.renderQueue >= 2450 || n.Contains("Cutout") || n.Contains("Cutoff");
         }
+
+        // The game's cloth shader (Cloth/ClothShader, _backface; queue 2000) cuts its own holes - nets, wire, camo netting. From
+        // its deferred pass: discard where _MainTex.a x _Color.a < (1 - _CutoutMask.r) x _CutOff, both read at the main texture's
+        // UV x _CutoutMaskUVScale (the backface one has none: 1), the mask at full detail. _CutOff 0 (most tents, tarps, flags)
+        // never cuts.
+        internal static bool ClothCut(Material m) =>
+            m != null && m.shader != null && m.shader.name.StartsWith("Cloth/") && m.HasProperty("_CutOff") && m.GetFloat("_CutOff") > 0f;
+
+        // Its mask; none set (the scaffolding net) = the shader's default, "cutoutmask": not a built-in name, so Unity's grey.
+        internal static Texture ClothMask(Material m)
+        {
+            Texture mask = m.HasProperty("_CutoutMask") ? m.GetTexture("_CutoutMask") : null;
+            return mask != null ? mask : Texture2D.grayTexture;
+        }
+
+        internal static float ClothMaskScale(Material m) => m.HasProperty("_CutoutMaskUVScale") ? m.GetFloat("_CutoutMaskUVScale") : 1f;
 
         // A painted decal (roads, sidewalks: kind 3 below) - a sheet laid over the ground.
         internal static bool PaintedDecal(Material m) => Kind(m) == 3;
         // Where a material's colour comes from (Kind below): for the ray tracing's material atlas (GiRt).
         internal static int ColourKind(Material m) => Kind(m);
 
-        // (0.24.101) BSG's TINTMASK (p0/Reflective/Bumped Specular SMap and kin; containers, cranes, painted metal): the
+        // BSG's TINTMASK (p0/Reflective/Bumped Specular SMap and kin; containers, cranes, painted metal): the
         // colour is _BaseTintColor laid over the texture through _TintMask - lerp(_MainTex x _Color, tint, mask.rgb), read
         // from the game's compiled deferred pass. The keyword alone switches it (no _HasTint test in that pass).
         internal static bool TintMasked(Material m) => m != null && m.IsKeywordEnabled("TINTMASK") && m.HasProperty("_TintMask")
@@ -566,12 +693,34 @@ namespace TraceSix.Source
             if (m.HasProperty("_MainTex0") && m.HasProperty("_MainTex1") && m.GetTexture("_MainTex0") != null)
                 k = m.shader.name.Contains("Decal") || m.shader.name.StartsWith("POMSix/Road") ? 3 : 2;   // POMSix swaps the road decal shader
             else if (m.HasProperty("_MainTex") && m.GetTexture("_MainTex") != null) k = 1;
+            else if (OwnAlbedo(m)) k = 1;
             else k = 0;
             _kind[id] = k;
             return k;
         }
 
-        private static Bounds TransformBounds(Bounds b, Matrix4x4 m)
+        // A plain material's colour texture and tint: _MainTex x _Color for most. ANGRYMESH's rock shaders (Lighthouse's cliffs
+        // and boulders, 'ANGRYMESH/PBR Rocks/PBR BlendTopDetail (Legacy)') have neither: _BaseAlbedoASmoothness x _BaseColor (a =
+        // smoothness, not coverage). Their moss on top (_TopAlbedoASmoothness, by the surface's slope) is not taken.
+        private static bool OwnAlbedo(Material m) => m != null && !m.HasProperty("_MainTex") && m.HasProperty("_BaseAlbedoASmoothness")
+                                                    && m.HasProperty("_BaseColor") && m.GetTexture("_BaseAlbedoASmoothness") != null;
+        internal static string ColourTexProp(Material m) => OwnAlbedo(m) ? "_BaseAlbedoASmoothness" : "_MainTex";
+        internal static string ColourTintProp(Material m) => OwnAlbedo(m) ? "_BaseColor" : "_Color";
+
+        // any texture set at all (for the collision layers' drawn meshes)
+        private static readonly Dictionary<int, bool> _textured = new Dictionary<int, bool>();
+        private static readonly List<int> _texIds = new List<int>();
+        private static bool Textured(Material m)
+        {
+            int id = m.GetInstanceID();
+            if (_textured.TryGetValue(id, out bool t)) return t;
+            m.GetTexturePropertyNameIDs(_texIds);
+            foreach (int p in _texIds) if (m.GetTexture(p) != null) { t = true; break; }
+            _textured[id] = t;
+            return t;
+        }
+
+        internal static Bounds TransformBounds(Bounds b, Matrix4x4 m)
         {
             Vector3 c = m.MultiplyPoint3x4(b.center), e = b.extents;
             Vector3 ax = m.MultiplyVector(new Vector3(e.x, 0f, 0f)), ay = m.MultiplyVector(new Vector3(0f, e.y, 0f)), az = m.MultiplyVector(new Vector3(0f, 0f, e.z));
@@ -585,8 +734,30 @@ namespace TraceSix.Source
         private static readonly string[] ColorProps = { "_Color", "_Color0", "_Color1", "_Color2" };
         private static readonly string[] TexProps = { "_MainTex", "_MainTex0", "_MainTex1", "_MainTex2", "_TintMask" };
 
-        // (0.24.155) glow: the copy that draws the material's glow too (GiEmission; the same material on a mesh beside a lamp
+        // glow: the copy that draws the material's glow too (GiEmission; the same material on a mesh beside a lamp
         // draws none) - a copy of its own, keyed by id x 2 + 1.
+        // A see-through glass material for the voxelizer: its hue into the glass scratch (TraceSixVoxelize MESH, _GiGlassVox)
+        // - its texture x _Color x its specular colour, the mortar left out. (Glass is never a solid material: its VoxMat entry is
+        // this one's alone.)
+        private static readonly HashSet<int> _voxGlass = new HashSet<int>();
+        private static Material VoxGlassMat(Material src)
+        {
+            Material m = VoxMat(src, false);
+            if (!_voxGlass.Add(m.GetInstanceID())) return m;
+            // 2: the game's coloured glass (GiGameGlass) - no mortar; its colour by its opacity, no specular colour
+            bool game = GiGameGlass.Takes(src);
+            m.SetFloat("_GiGlassVox", game ? 2f : 1f);
+            // (a framed window has no specular colour: its texture's hue alone)
+            Color spec = !game && src.HasProperty("_SpecColor") ? src.GetColor("_SpecColor") : Color.white;
+            m.SetColor("_GiGlassColor", Mathf.Max(spec.r, Mathf.Max(spec.g, spec.b)) > 0.01f ? spec : Color.white);
+            m.SetFloat("_GiCutout", 0f);
+            m.SetFloat("_GiPaint", 0f);
+            m.SetFloat("_GiTint", 0f);
+            m.SetFloat("_GiTwoSided", 1f);
+            m.SetFloat("_GiEmit", 0f);
+            return m;
+        }
+
         private static Material VoxMat(Material src, bool glow)
         {
             GiEmission.Glow g = glow ? GiEmission.Of(src) : null;
@@ -598,7 +769,7 @@ namespace TraceSix.Source
             // that is absent and reads as zero (the first build's black map: no source has all of these).
             // So every colour/texture the source lacks is set to white here. Asked of the source, not of the
             // copy: GetColor on an absent property logs an error.
-            bool textured = Kind(src) != 0;   // (1.0.0) without a colour texture the tint IS the colour, black included
+            bool textured = Kind(src) != 0;   // without a colour texture the tint IS the colour, black included
             foreach (string c in ColorProps)
             {
                 if (!src.HasProperty(c)) { m.SetColor(c, Color.white); continue; }
@@ -609,6 +780,16 @@ namespace TraceSix.Source
             }
             foreach (string t in TexProps)
                 if (!src.HasProperty(t) || src.GetTexture(t) == null) m.SetTexture(t, Texture2D.whiteTexture);
+            if (OwnAlbedo(src))
+            {
+                // (its colour under other names: into the ones our shader reads)
+                const string tex = "_BaseAlbedoASmoothness";
+                m.SetTexture("_MainTex", src.GetTexture(tex));
+                m.SetTextureScale("_MainTex", src.GetTextureScale(tex));
+                m.SetTextureOffset("_MainTex", src.GetTextureOffset(tex));
+                Color tint = src.GetColor("_BaseColor");
+                m.SetColor("_Color", tint.r + tint.g + tint.b < 0.003f ? Color.white : tint);
+            }
 
             int kind = Kind(src);
             m.SetFloat("_GiPaint", kind == 3 ? 2f : (kind == 2 ? 1f : 0f));
@@ -623,7 +804,14 @@ namespace TraceSix.Source
                             || n.IndexOf("sided", System.StringComparison.OrdinalIgnoreCase) >= 0 || n.Contains("Double");
             m.SetFloat("_GiTwoSided", twoSided ? 1f : 0f);
             if (!src.HasProperty("_Cutoff")) m.SetFloat("_Cutoff", 0.5f);
+            // the cloth shader's own cut (ClothCut): its mask, scale and cut-off into what GISixVoxelize reads
+            bool clothCut = cutout && ClothCut(src);
+            m.SetFloat("_GiClothCut", clothCut ? 1f : 0f);
+            m.SetTexture("_CutoutMask", clothCut ? ClothMask(src) : Texture2D.whiteTexture);
+            m.SetFloat("_CutoutMaskUVScale", clothCut ? ClothMaskScale(src) : 1f);
+            if (clothCut) m.SetFloat("_Cutoff", src.GetFloat("_CutOff"));
             m.SetFloat("_GiEmit", g != null ? 1f : 0f);
+            m.SetFloat("_GiClothVox", GiCloth.IsCloth(src) ? 1f : 0f);   // counted for OPACITY's cloth mark
             if (g != null)
             {
                 m.SetTexture("_GiEmitTex0", g.tex0 != null ? g.tex0 : Texture2D.whiteTexture);
@@ -668,7 +856,7 @@ namespace TraceSix.Source
                 _lv[l].valid = false;
                 Shader.SetGlobalTexture(IdFaces[l], _lv[l].faces);
             }
-            // (0.24.155) the glow: rgb = sqrt(glow / 16), a = the way it faces - 8 bits a channel, like the colour
+            // the glow: rgb = sqrt(glow / 16), a = the way it faces - 8 bits a channel, like the colour
             for (int l = 0; l < Levels; l++)
             {
                 if (_lv[l].glow != null || !GiEmission.Built) continue;
@@ -686,25 +874,6 @@ namespace TraceSix.Source
                 _nrm.Create();
                 Shader.SetGlobalTexture(IdNrm, _nrm);
             }
-            // Scratch for the volume being rebuilt: Slices integer slices per voxel slice.
-            if (_accum == null)
-            {
-                _accum = new RenderTexture(Res, Res, 0, RenderTextureFormat.RInt, RenderTextureReadWrite.Linear)
-                {
-                    name = "TraceSix Voxel Scratch", dimension = TextureDimension.Tex3D, volumeDepth = Res * Slices, enableRandomWrite = true,
-                    filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
-                };
-                _accum.Create();
-            }
-            if (_accumGlow == null)
-            {
-                _accumGlow = new RenderTexture(Res, Res, 0, RenderTextureFormat.RInt, RenderTextureReadWrite.Linear)
-                {
-                    name = "TraceSix Voxel Glow Scratch", dimension = TextureDimension.Tex3D, volumeDepth = Res * GlowSlices, enableRandomWrite = true,
-                    filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
-                };
-                _accumGlow.Create();
-            }
             if (_dummy == null)
             {
                 _dummy = new RenderTexture(Res * Px, Res * Px, 0, RenderTextureFormat.R8) { name = "TraceSix Voxel Raster", hideFlags = HideFlags.DontSave };
@@ -714,8 +883,29 @@ namespace TraceSix.Source
             {
                 _passMat = new Material(GiAssets.Voxelize) { hideFlags = HideFlags.DontSave };
                 _passGlow = _passMat.FindPass("EMISSION");
+                _passGlass = _passMat.FindPass("GLASSVOX");
+                _passAoVox = _passMat.FindPass("AOVOX");
+                _passAoDown = _passMat.FindPass("AODOWN");
+                _passAoFromVol = _passMat.FindPass("AOFROMVOL");
+                if (_passAoVox < 0 || _passAoDown < 0 || _passAoFromVol < 0)
+                    Plugin.MyLog.LogWarning("[TraceSix] Fine Voxel AO: the shader bundle lacks the AOVOX / AODOWN / AOFROMVOL passes (an older Assets folder?)"
+                        + (_passAoVox < 0 || _passAoDown < 0 ? " - it stays off." : " - no far cascade."));
             }
             if (_cb == null) _cb = new CommandBuffer { name = "TraceSix Voxelize" };
+            // the see-through glass's volumes ("Tinted Sunlight Through Glass": the light cells' march takes its colour) -
+            // cleared (a new texture holds anything), the levels built again to fill them
+            for (int l = 0; l < Levels; l++)
+            {
+                if (_lv[l].glass != null || !(GiGlass.Active || GiGameGlass.Any) || _passGlass < 0) continue;
+                _lv[l].glass = Volume("TraceSix Voxel Glass " + l);
+                var clear = new CommandBuffer { name = "TraceSix Voxel Glass Clear" };
+                clear.SetRenderTarget(new RenderTargetIdentifier(_lv[l].glass, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
+                clear.ClearRenderTarget(false, true, Color.clear);
+                GiGpuTimer.Run(clear);
+                clear.Release();
+                _lv[l].valid = false;
+                Shader.SetGlobalTexture(IdGlass[l], _lv[l].glass);
+            }
         }
 
         private static RenderTexture Blocks(string name, int size)
@@ -748,24 +938,34 @@ namespace TraceSix.Source
             StepKind = StepDraws = 0;
             if (!GiConfig.On || !_collected || !GiAssets.Load()) return;
             EnsureTargets();
-            GiEmission.SetSwitch();   // (0.24.155) "Glowing Surfaces Give Light": live
+            GiEmission.SetSwitch();   // "Glowing Surfaces Give Light": live
+            // the light cells' march takes the see-through glass's colour ("Tinted Sunlight Through Glass")
+            Shader.SetGlobalFloat(IdGlassOn, _lv[Levels - 1].glass != null && (GiGlass.Active || GiGameGlass.Any) && GiConfig.RtGlassSun.Value && !GiTest.RtNoGlassTint ? 1f : 0f);
             // Rays skip empty blocks once every volume has its blocks worked out (they are, with the volume).
             Shader.SetGlobalFloat(IdSkip, AllReady ? 1f : 0f);   // rays cross empty blocks in one go, once the block maps are built
+            AoFrame(cam.transform.position);
             if (_rbLevel >= 0) { ContinueRebuild(); return; }
+            if (_accum != null && ScratchIdleSeconds > 0f && Time.unscaledTime - _scratchUsedAt > ScratchIdleSeconds)
+            {
+                FreeScratch();
+                if (_scratchFrees++ < 3)
+                    Plugin.LogDetail("[TraceSix] Voxel world: no volume rebuilt for " + ScratchIdleSeconds.ToString("F0")
+                        + " s, the rebuild scratch (167 MB of video memory) freed; the next rebuild makes it again.");
+            }
 
             Vector3 cp = cam.transform.position;
             if (AllReady && Time.unscaledTime >= _doorLookAt)
             {
-                _doorLookAt = Time.unscaledTime + 0.1f;   // ("Doors Let Light In As They Open": always on since 0.24.148)
+                _doorLookAt = Time.unscaledTime + 0.1f;
                 int door = DoorMoved(cp, true);
                 if (door > 0)
                 {
                     Plugin.LogDetail(door == 1
                             ? "[TraceSix] A door near the camera has begun to move: the fine voxel volume is rebuilt without it until it is still."
                             : "[TraceSix] A door near the camera has moved: the fine voxel volume is rebuilt with it where it is now.");
-                    _doorRebuilds++;
                     StartRebuild(0, cp);
                     _rbForDoor = true;
+                    for (int c = 0; c < AoDrawn; c++) _aoc[c].dirty = true;
                     return;
                 }
             }
@@ -792,6 +992,157 @@ namespace TraceSix.Source
                     return;
                 }
             }
+            // the light's volumes first: the AO copies wait for them, the finest first
+            if (AoWanted && AllReady)
+                for (int c = 0; c < AoDrawn; c++)
+                    if (AoStale(c, cp))
+                    {
+                        StartRebuild(AoLevel + c, cp + Vector3.ClampMagnitude(_aoVel * AoLead, Res * AoVoxel[c] * AoSlack));
+                        return;
+                    }
+        }
+
+        //--- Fine Voxel AO -----------------------------------------------------------------------------------
+
+        // Every frame: the camera's speed (to build the next copy ahead of it), cascade 2 read again after each build of the
+        // light's 0.5 m volume, and the cascades' globals.
+        private static void AoFrame(Vector3 cp)
+        {
+            float now = Time.unscaledTime, dt = now - _aoLastTime;
+            if (_aoLastTime > 0f && dt > 1e-4f && dt < 0.5f)
+            {
+                Vector3 v = (cp - _aoLastCam) / dt;
+                _aoVel = v.sqrMagnitude > 400f ? Vector3.zero : Vector3.Lerp(_aoVel, v, Mathf.Clamp01(dt / 0.25f));   // > 20 m/s: a teleport
+            }
+            else _aoVel = Vector3.zero;
+            _aoLastCam = cp;
+            _aoLastTime = now;
+            if (_aoNone == null)
+            {
+                // until a cascade is made the picture passes still bind its textures (not read: its box w = 0)
+                _aoNone = AoVolume("TraceSix Fine AO none", 1);
+                for (int c = 0; c < AoCascades; c++)
+                    for (int m = 0; m < 4; m++)
+                    {
+                        Shader.SetGlobalTexture(IdAoTex(c, false, m), _aoNone);
+                        Shader.SetGlobalTexture(IdAoTex(c, true, m), _aoNone);
+                    }
+            }
+            bool on = AoWanted;
+            if (on && _passAoFromVol >= 0 && _lv[0].valid && _aoc[2].fromStamp != _stamp[0]) ReadAoFromLight();
+            Shader.SetGlobalVector(IdAoParams, new Vector4(FineAoOn ? GiConfig.FineAoStrength.Value : 0f, AoVoxel[0], 0f, 0f));
+            SetAoBoxes(on);
+        }
+
+        // Each built cascade's box (w = 0: not built or off); _GiAoBox / _GiAoFade = the outermost, for AOSix.
+        private static void SetAoBoxes(bool on)
+        {
+            Vector4 outerBox = Vector4.zero, outerFade = Vector4.zero;
+            for (int c = 0; c < AoCascades; c++)
+            {
+                Level lv = _aoc[c].lv;
+                Vector4 box = on && lv.valid ? new Vector4(lv.origin.x, lv.origin.y, lv.origin.z, 1f / (Res * AoVoxel[c])) : Vector4.zero;
+                Vector4 fade = new Vector4(AoMargin, 1f / Mathf.Max(AoFadeLength[c], 0.01f), 0f, 0f);
+                Shader.SetGlobalVector(IdAoBoxes[c], box);
+                Shader.SetGlobalVector(IdAoFades[c], fade);
+                if (box.w > 0f) { outerBox = box; outerFade = fade; }
+            }
+            Shader.SetGlobalVector(IdAoBox, outerBox);
+            Shader.SetGlobalVector(IdAoFade, outerFade);
+        }
+
+        private static bool AoStale(int c, Vector3 cp)
+        {
+            Level lv = _aoc[c].lv;
+            if (!lv.valid || _aoc[c].dirty) return true;
+            float size = Res * AoVoxel[c];
+            Vector3 d = cp - (lv.origin + Vector3.one * (size * 0.5f));
+            return Mathf.Max(Mathf.Abs(d.x), Mathf.Max(Mathf.Abs(d.y), Mathf.Abs(d.z))) > size * AoSlack;
+        }
+
+        private static RenderTexture AoVolume(string name, int res)
+        {
+            var rt = new RenderTexture(res, res, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
+            {
+                name = name, dimension = TextureDimension.Tex3D, volumeDepth = res,
+                filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
+            };
+            rt.Create();
+            return rt;
+        }
+
+        // A cascade's textures (made the first time it is wanted, kept: 18 MB each).
+        private static void EnsureAoTargets(int c)
+        {
+            AoCascade a = _aoc[c];
+            if (a.p == null) { a.p = new RenderTexture[AoCopies[c]]; a.n = new RenderTexture[AoCopies[c]]; }
+            for (int m = 0; m < AoCopies[c]; m++)
+            {
+                if (a.p[m] != null && a.p[m].IsCreated() && a.n[m] != null && a.n[m].IsCreated()) continue;
+                if (a.p[m] != null) { a.p[m].Release(); Object.Destroy(a.p[m]); }
+                if (a.n[m] != null) { a.n[m].Release(); Object.Destroy(a.n[m]); }
+                a.p[m] = AoVolume("TraceSix Fine AO " + c + "+" + m, Res >> m);
+                a.n[m] = AoVolume("TraceSix Fine AO " + c + "-" + m, Res >> m);
+                a.lv.valid = false;
+            }
+        }
+
+        // Into a cascade's finest copy (both facing sets: firstPass from the scratch or the light volume), then each coarser
+        // copy from the one below. All in one frame, so the picture never sees half a cascade.
+        private static void ResolveAo(CommandBuffer cb, int c, int firstPass)
+        {
+            AoCascade a = _aoc[c];
+            for (int sign = 0; sign < 2; sign++)
+            {
+                RenderTexture[] set = sign == 0 ? a.p : a.n;
+                cb.SetGlobalFloat(IdAoSign, sign);
+                for (int z = 0; z < Res; z++)
+                {
+                    cb.SetGlobalFloat(IdSlice, z);
+                    cb.SetRenderTarget(new RenderTargetIdentifier(set[0], 0, CubemapFace.Unknown, z));
+                    cb.DrawProcedural(Matrix4x4.identity, _passMat, firstPass, MeshTopology.Triangles, 3);
+                }
+                for (int m = 1; m < AoCopies[c]; m++)
+                {
+                    cb.SetGlobalTexture(IdAoRead, set[m - 1]);
+                    for (int z = 0; z < Res >> m; z++)
+                    {
+                        cb.SetGlobalFloat(IdSlice, z);
+                        cb.SetRenderTarget(new RenderTargetIdentifier(set[m], 0, CubemapFace.Unknown, z));
+                        cb.DrawProcedural(Matrix4x4.identity, _passMat, _passAoDown, MeshTopology.Triangles, 3);
+                    }
+                }
+            }
+        }
+
+        private static void PublishAo(int c)
+        {
+            AoCascade a = _aoc[c];
+            for (int m = 0; m < AoCopies[c]; m++)
+            {
+                Shader.SetGlobalTexture(IdAoTex(c, false, m), a.p[m]);
+                Shader.SetGlobalTexture(IdAoTex(c, true, m), a.n[m]);
+            }
+            Shader.SetGlobalVector(IdAoParams, new Vector4(AoWanted ? GiConfig.FineAoStrength.Value : 0f, AoVoxel[0], 0f, 0f));
+            SetAoBoxes(AoWanted);
+        }
+
+        // Cascade 2 = the light's 0.5 m volume as it is now (no meshes drawn).
+        private static void ReadAoFromLight()
+        {
+            EnsureAoTargets(2);
+            if (_aoCb == null) _aoCb = new CommandBuffer { name = "TraceSix Fine AO" };
+            _aoCb.Clear();
+            _aoCb.SetGlobalTexture(IdAoVolRead, _lv[0].vol);
+            ResolveAo(_aoCb, 2, _passAoFromVol);
+            GiGpuTimer.Run(_aoCb);
+            AoCascade a = _aoc[2];
+            a.lv.origin = _lv[0].origin;
+            a.lv.valid = true;
+            a.fromStamp = _stamp[0];
+            PublishAo(2);
+            if (GiConfig.DebugLog.Value || a.builds++ < 1)
+                Plugin.LogDetail("[TraceSix] Fine Voxel AO cascade 2 (0.5 m, " + (Res * AoVoxel[2]) + " m across) read from the light's 0.5 m volume.");
         }
 
         // 2: a door part inside the fine volume is not where it was when the volume was built (or one is left out
@@ -861,15 +1212,69 @@ namespace TraceSix.Source
             _cb.SetRenderTarget(_dummy);
             _cb.SetRandomWriteTarget(1, _accum);
             _cb.SetRandomWriteTarget(2, _accumGlow);
+            if (_accumGlass != null) _cb.SetRandomWriteTarget(3, _accumGlass);
             _cb.SetGlobalVector(IdOrigin, new Vector4(origin.x, origin.y, origin.z, 1f / voxel));
             _cb.SetGlobalFloat(IdRes, Res);
             _cb.SetGlobalFloat(IdPx, Px);
         }
 
+        // The scratch for the volume being rebuilt (Slices integer slices per voxel slice, and the glow's): 167 MB, made by a
+        // rebuild and freed when none has run for ScratchIdleSeconds (0 = kept).
+        public static float ScratchIdleSeconds = 20f;
+        private static float _scratchUsedAt;
+        private static int _scratchFrees;
+
+        private static void EnsureScratch()
+        {
+            _scratchUsedAt = Time.unscaledTime;
+            if (_accumGlass == null && _lv[0].glass != null)
+            {
+                _accumGlass = new RenderTexture(Res, Res, 0, RenderTextureFormat.RInt, RenderTextureReadWrite.Linear)
+                {
+                    name = "TraceSix Voxel Glass Scratch", dimension = TextureDimension.Tex3D, volumeDepth = Res, enableRandomWrite = true,
+                    filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
+                };
+                _accumGlass.Create();
+            }
+            if (_accum == null)
+            {
+                _accum = new RenderTexture(Res, Res, 0, RenderTextureFormat.RInt, RenderTextureReadWrite.Linear)
+                {
+                    name = "TraceSix Voxel Scratch", dimension = TextureDimension.Tex3D, volumeDepth = Res * Slices, enableRandomWrite = true,
+                    filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
+                };
+                _accum.Create();
+            }
+            if (_accumGlow == null)
+            {
+                _accumGlow = new RenderTexture(Res, Res, 0, RenderTextureFormat.RInt, RenderTextureReadWrite.Linear)
+                {
+                    name = "TraceSix Voxel Glow Scratch", dimension = TextureDimension.Tex3D, volumeDepth = Res * GlowSlices, enableRandomWrite = true,
+                    filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave
+                };
+                _accumGlow.Create();
+            }
+        }
+
+        // (never during a rebuild: it holds the volume being built)
+        private static void FreeScratch()
+        {
+            foreach (RenderTexture rt in new[] { _accum, _accumGlow, _accumGlass })
+                if (rt != null) { rt.Release(); UnityEngine.Object.Destroy(rt); }
+            _accum = _accumGlow = _accumGlass = null;
+        }
+
         private static void StartRebuild(int l, Vector3 camPos)
         {
-            Level lv = _lv[l];
-            float vs = VoxelSize[l], size = Res * vs, snap = vs * 8f;
+            EnsureScratch();
+            bool ao = l >= AoLevel;
+            if (ao)
+            {
+                EnsureAoTargets(l - AoLevel);
+                _aoc[l - AoLevel].dirty = false;
+            }
+            Level lv = ao ? _aoc[l - AoLevel].lv : _lv[l];
+            float vs = ao ? AoVoxel[l - AoLevel] : VoxelSize[l], size = Res * vs, snap = vs * 8f;
             // Snapped to whole voxels so a rebuild lands on the same grid as the one before.
             Vector3 c = new Vector3(Mathf.Round(camPos.x / snap) * snap, Mathf.Round(camPos.y / snap) * snap, Mathf.Round(camPos.z / snap) * snap);
             lv.nextOrigin = c - Vector3.one * (size * 0.5f);
@@ -880,8 +1285,8 @@ namespace TraceSix.Source
             else for (int i = 0; i < _doors.Count; i++) SetBox(_doors[i]);   // the doors' boxes move with them
             // Coarse volumes skip what is far smaller than their voxels: it would add next to no coverage.
             _rbList.Clear();
-            float minExt = l == 0 ? 0f : vs * 0.25f;
-            bool fine = l == 0;
+            float minExt = l == 0 || ao ? 0f : vs * 0.25f;
+            bool fine = l == 0 || ao;
             Vector3 lo = box.min, hi = box.max;
             Box[] bx = _boxes;
             for (int i = 0; i < _boxCount; i++)
@@ -899,8 +1304,14 @@ namespace TraceSix.Source
             _cb.Clear();
             _cb.SetRenderTarget(new RenderTargetIdentifier(_accum, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
             _cb.ClearRenderTarget(false, true, Color.clear);
+            // (the AO copy: the glow and glass scratches are written by the mesh pass but not read; every rebuild clears them first)
             _cb.SetRenderTarget(new RenderTargetIdentifier(_accumGlow, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
             _cb.ClearRenderTarget(false, true, Color.clear);
+            if (_accumGlass != null)
+            {
+                _cb.SetRenderTarget(new RenderTargetIdentifier(_accumGlass, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
+                _cb.ClearRenderTarget(false, true, Color.clear);
+            }
             BindWrite(lv.nextOrigin, vs);
             foreach (Terrain t in Terrain.activeTerrains)
             {
@@ -922,10 +1333,10 @@ namespace TraceSix.Source
                 _cb.DrawProcedural(Matrix4x4.identity, _passMat, 1, MeshTopology.Triangles, 3);
             }
             _cb.ClearRandomWriteTargets();
-            Graphics.ExecuteCommandBuffer(_cb);
+            GiGpuTimer.Run(_cb);
             StepLevel = l;
             StepKind = 1;
-            if (GiConfig.DebugLog.Value) LastStep = "voxel volume " + l + " rebuild started (" + _rbList.Count + " meshes picked from " + _cands.Count + ")";
+            if (GiConfig.DebugLog.Value) LastStep = (ao ? "fine AO copy" : "voxel volume " + l) + " rebuild started (" + _rbList.Count + " meshes picked from " + _cands.Count + ")";
         }
 
         private static void SetBox(Cand k)
@@ -950,6 +1361,8 @@ namespace TraceSix.Source
 
         private static void ContinueRebuild()
         {
+            _scratchUsedAt = Time.unscaledTime;
+            if (_rbLevel >= AoLevel) { ContinueAo(_rbLevel - AoLevel); return; }
             Level lv = _lv[_rbLevel];
             int l = _rbLevel, budget = GiProbes.Ready ? GiConfig.DrawBudget.Value : Mathf.Max(GiConfig.DrawBudget.Value, startUpDrawBudget), drawn = 0;
             _cb.Clear();
@@ -965,6 +1378,13 @@ namespace TraceSix.Source
                     _cb.DrawMesh(k.mesh, k.l2w, VoxMat(sm, k.glow), s, 0);
                     drawn++;
                 }
+                for (int s = 0; k.glass != null && _accumGlass != null && s < k.glass.Length; s++)
+                {
+                    Material gm = k.glass[s];
+                    if (gm == null) continue;
+                    _cb.DrawMesh(k.mesh, k.l2w, VoxGlassMat(gm), s, 0);
+                    drawn++;
+                }
             }
             _cb.ClearRandomWriteTargets();
             _rbDraws += drawn;
@@ -976,6 +1396,8 @@ namespace TraceSix.Source
                 // slice, in this one frame, so readers only ever see a complete volume.
                 _cb.SetGlobalTexture("_GiAccumRead", _accum);
                 _cb.SetGlobalTexture("_GiAccumGlowRead", _accumGlow);
+                bool glassNow = lv.glass != null && _accumGlass != null && _passGlass >= 0;
+                if (glassNow) _cb.SetGlobalTexture("_GiAccumGlassRead", _accumGlass);
                 float vsize = VoxelSize[l];
                 var slab = new Bounds(lv.nextOrigin + new Vector3(Res * vsize * 0.5f, Res * vsize * 0.5f, 0f), new Vector3(Res * vsize, Res * vsize, vsize));
                 // The openings anywhere near this volume, once (a voxel of margin), so each of the 128 slices
@@ -1020,9 +1442,16 @@ namespace TraceSix.Source
                         _cb.SetRenderTarget(new RenderTargetIdentifier(lv.glow, 0, CubemapFace.Unknown, z));
                         _cb.DrawProcedural(Matrix4x4.identity, _passMat, _passGlow, MeshTopology.Triangles, 3);
                     }
+                    if (glassNow)
+                    {
+                        _cb.SetRenderTarget(new RenderTargetIdentifier(lv.glass, 0, CubemapFace.Unknown, z));
+                        _cb.DrawProcedural(Matrix4x4.identity, _passMat, _passGlass, MeshTopology.Triangles, 3);
+                    }
                 }
                 // Which blocks of the finished volume hold anything: 4 voxels a side, then 16 from those.
                 _cb.SetGlobalTexture("_GiVolRead", lv.vol);
+                if (glassNow) _cb.SetGlobalTexture("_GiGlassRead", lv.glass);
+                _cb.SetGlobalFloat("_GiGlassReadOn", glassNow ? 1f : 0f);
                 for (int z = 0; z < OccA; z++)
                 {
                     _cb.SetGlobalFloat(IdSlice, z);
@@ -1037,7 +1466,7 @@ namespace TraceSix.Source
                     _cb.DrawProcedural(Matrix4x4.identity, _passMat, PassOccB, MeshTopology.Triangles, 3);
                 }
             }
-            Graphics.ExecuteCommandBuffer(_cb);
+            GiGpuTimer.Run(_cb);
             StepLevel = l;
             StepKind = done ? 3 : 2;
             StepDraws = drawn;
@@ -1058,6 +1487,7 @@ namespace TraceSix.Source
             Shader.SetGlobalTexture(IdOccA[l], lv.occA);
             Shader.SetGlobalTexture(IdOccB[l], lv.occB);
             if (lv.glow != null) Shader.SetGlobalTexture(IdGlow[l], lv.glow);
+            if (lv.glass != null) Shader.SetGlobalTexture(IdGlass[l], lv.glass);
             Shader.SetGlobalVector(IdOrg[l], new Vector4(lv.origin.x, lv.origin.y, lv.origin.z, 1f / VoxelSize[l]));
             Shader.SetGlobalFloat(IdRes, Res);
             Shader.SetGlobalFloat(IdFormat, Format);
@@ -1074,6 +1504,53 @@ namespace TraceSix.Source
                 LogContents(l, lv.vol);
             }
             _builds++;
+            _rbList.Clear();
+        }
+
+        // A drawn AO cascade's share of a rebuild: its meshes (no glass: it lets the sky in), then the resolve into its copies.
+        private static void ContinueAo(int c)
+        {
+            AoCascade a = _aoc[c];
+            int drawn = 0;
+            _cb.Clear();
+            BindWrite(a.lv.nextOrigin, AoVoxel[c]);
+            while (_rbIdx < _rbList.Count && drawn < GiConfig.DrawBudget.Value)
+            {
+                Cand k = _rbList[_rbIdx++];
+                if (k.mesh == null) continue;
+                for (int s = 0; s < k.src.Length; s++)
+                {
+                    Material sm = k.src[s];
+                    if (sm == null) continue;
+                    _cb.DrawMesh(k.mesh, k.l2w, VoxMat(sm, k.glow), s, 0);
+                    drawn++;
+                }
+            }
+            _cb.ClearRandomWriteTargets();
+            _rbDraws += drawn;
+            _rbFrames++;
+            bool done = _rbIdx >= _rbList.Count;
+            if (done)
+            {
+                _cb.SetGlobalTexture("_GiAccumRead", _accum);
+                ResolveAo(_cb, c, _passAoVox);
+            }
+            GiGpuTimer.Run(_cb);
+            StepLevel = AoLevel + c;
+            StepKind = done ? 3 : 2;
+            StepDraws = drawn;
+            if (GiConfig.DebugLog.Value) LastStep = "fine AO cascade " + c + ": " + drawn + " draws" + (done ? " + the resolve" : "");
+            if (!done) return;
+
+            a.lv.origin = a.lv.nextOrigin;
+            a.lv.valid = true;
+            PublishAo(c);
+            _rbLevel = -1;
+            if (GiConfig.DebugLog.Value || a.builds < 2)
+                Plugin.LogDetail("[TraceSix] Fine Voxel AO cascade " + c + " (" + AoVoxel[c] + " m voxels, " + (Res * AoVoxel[c]) + " m across) built: "
+                    + _rbList.Count + " meshes, " + _rbDraws + " draws over " + _rbFrames + " frames, "
+                    + ((Time.realtimeSinceStartup - _rbStart) * 1000f).ToString("F0") + " ms of wall time.");
+            a.builds++;
             _rbList.Clear();
         }
 
@@ -1152,36 +1629,6 @@ namespace TraceSix.Source
             Read(lv.faces, done);
         }
 
-        // Debug: the 2 x 2 x 2 voxels from b of one level - their packed opacity (x fastest, then y, then z) and
-        // their stored normals (two numbers each: the + facings, the - facings). null = could not be read.
-        public static void ReadBlock(int level, Vector3Int b, System.Action<uint[], int[]> done)
-        {
-            Level lv = _lv[level];
-            if (!lv.valid || _nrm == null) { done(null, null); return; }
-            AsyncGPUReadback.Request(lv.vol, 0, b.x, 2, b.y, 2, b.z, 2, TextureFormat.RGBA32, rq =>
-            {
-                if (rq.hasError) { done(null, null); return; }
-                var cov = new uint[8];
-                for (int z = 0; z < 2; z++)
-                {
-                    var px = rq.GetData<byte>(z);
-                    for (int i = 0; i < 4; i++) cov[z * 4 + i] = (uint)(px[i * 4] | px[i * 4 + 1] << 8 | px[i * 4 + 2] << 16 | px[i * 4 + 3] << 24);
-                }
-                AsyncGPUReadback.Request(_nrm, 0, b.x, 2, b.y, 2, level * Res + b.z, 2, rn =>
-                {
-                    if (rn.hasError) { done(cov, null); return; }
-                    var nr = new int[16];
-                    for (int z = 0; z < 2; z++)
-                    {
-                        var px = rn.GetData<int>(z);
-                        if (px.Length < 8) { done(cov, null); return; }
-                        for (int i = 0; i < 8; i++) nr[z * 8 + i] = px[i];
-                    }
-                    done(cov, nr);
-                });
-            });
-        }
-
         // Debug: every mesh in the scene whose bounds hold one of the points, and whether it is in the voxel
         // world - and if not, which of the collection's rules left it out (the rules of Add, in its order).
         private const float Near = 2f;   // Explain: a box this wide around each point
@@ -1223,7 +1670,9 @@ namespace TraceSix.Source
                 else if (_lampIds.Contains(id) && !GiConfig.LampFixtures.Value) why = "OUT: part of a lamp's own fixture";
                 else if (go.layer == _layerCulling && !GiConfig.CullLayer.Value) why = "OUT: on the 'CullingMask' layer (Voxelise Culling-Layer Geometry is off)";
                 else if (go.layer == _layerCulling && _standIns.Contains(id)) why = "OUT: a far-view stand-in";
-                else if (!WorldLayer(go.layer)) why = "OUT: on layer '" + LayerMask.LayerToName(go.layer) + "'";
+                else if (!WorldLayer(go.layer) && !DrawnOnlyLayer(go.layer)) why = "OUT: on layer '" + LayerMask.LayerToName(go.layer) + "'";
+                else if (DrawnOnlyLayer(go.layer) && (!r.enabled && !GiCulling.Culls(r) || r.shadowCastingMode == UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly))
+                    why = "OUT: on layer '" + LayerMask.LayerToName(go.layer) + "' and not drawn (a collision helper)";
                 else if (!usable) why = "OUT: no solid material with a colour texture";
                 else if (ext < 0.25f || ext > 3000f) why = "OUT: by its size";
                 else

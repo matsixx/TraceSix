@@ -1,3 +1,11 @@
+// TraceSix - global illumination for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System.Collections;
 using BepInEx;
 using BepInEx.Configuration;
@@ -15,7 +23,10 @@ namespace TraceSix.Source
         private Coroutine _pending, _lateSetUp;
         private bool _setUp;   // this raid's world has been read (done at raid start if the mod is on, else when it is switched on)
         private int _sources = -1;  // the settings that choose what is voxelised, as the map was last read with
-        private static int Sources => (GiConfig.CoarseFull.Value ? 1 : 0) | (GiConfig.ColliderLayer.Value ? 2 : 0) | (GiConfig.CullLayer.Value ? 4 : 0) | (GiConfig.LampFixtures.Value ? 16 : 0);
+        // (32: the see-through glass - a pane on TraceSix's glass is left out of the voxels and goes into the ray-traced scene as glass)
+        private const int GlassSource = 32;
+        private static int Sources => (GiConfig.CoarseFull.Value ? 1 : 0) | (GiConfig.ColliderLayer.Value ? 2 : 0) | (GiConfig.CullLayer.Value ? 4 : 0) | (GiConfig.LampFixtures.Value ? 16 : 0)
+                                      | (GiConfig.GlassSeeThrough.Value ? GlassSource : 0);
         private int _raidSky;
         private int _leftAlone;   // the sky object of a raid on a map in "Maps Without Indirect Light": said once
         private Object _sky;   // the raid's sky object: gone with its scenes = the raid is over
@@ -23,13 +34,12 @@ namespace TraceSix.Source
         private float _nextScopeFind;
         private readonly System.Diagnostics.Stopwatch _sw = new System.Diagnostics.Stopwatch();
 
-        // (0.24.143) The raid's camera: the game's 'FPS Camera'. Camera.main is that on the flat screen, but in VR (SPT-VR) the
-        // main menu's camera is tagged MainCamera too and can still be the main one when the raid is set up - 0.24.142 took
-        // 'MainMenuCamera' there: the light volumes centred out in the menu scene (empty), the rays traced for a camera no one
-        // sees (his "ray tracing doesn't seem to be working at all in VR"). Camera.main only when it is no stereo camera.
+        // The raid's camera: the game's 'FPS Camera'. Camera.main is that on the flat screen, but in VR (SPT-VR) the
+        // main menu's camera is tagged MainCamera too and can still be the main one when the raid is set up
+        // (taken, the light volumes centre out in the empty menu scene and the rays trace for a camera no one sees). Camera.main only when it is no stereo camera.
         internal static Camera Cam;
 
-        // (0.24.159) Factory, the Lab and the Labyrinth never get the ray-traced sun shadows (his call: they break those
+        // Factory, the Lab and the Labyrinth never get the ray-traced sun shadows (they break those
         // maps); the lamps' shadow rays go on as they do at night, with the sun's part off.
         internal static bool NoSunMap;
         private static bool IsNoSunMap(string map) =>
@@ -81,6 +91,7 @@ namespace TraceSix.Source
 
         private void Update()
         {
+            GiGpuTimer.Tick();
             GiStartup.Frame();
             // The shaders made ready once, a few seconds after the game has started (the menu): see GiAssets.WarmUp.
             if (!_warmed && Time.unscaledTime > 5f && _raidSky == 0)
@@ -100,9 +111,14 @@ namespace TraceSix.Source
                 Plugin.MyLog.LogInfo("[TraceSix] Toggle key: indirect light " + (GiConfig.Enabled.Value ? "on" : "off") + ".");
             }
             GameAmbient.Sync();
+            GiObjectLight.Tick();
+            GiCloth.Tick();
+            GiSunFlicker.Tick();
             GiRt.Tick(this, _raidSky, _setUp && _pending == null && _lateSetUp == null);
             GiLightPass.Tick();
             GiGlass.Tick();
+            GiLens.Tick();
+            GiGameGlassShading.Tick();
             if (_raidSky == 0) return;
             if (_sky == null)
             {
@@ -117,26 +133,28 @@ namespace TraceSix.Source
                 if (_cam.GetComponent<GiDebugView>() == null) _cam.gameObject.AddComponent<GiDebugView>();
                 if (_cam.GetComponent<GiCamera>() == null) _cam.gameObject.AddComponent<GiCamera>();
                 if (_cam.GetComponent<GiRtCamera>() == null) _cam.gameObject.AddComponent<GiRtCamera>();
-                if (_cam.GetComponent<GiGlassBlur>() == null) _cam.gameObject.AddComponent<GiGlassBlur>();   // (0.24.124)
-                if (_cam.GetComponent<GiGlassSun>() == null) _cam.gameObject.AddComponent<GiGlassSun>();   // (0.24.125)
+                if (_cam.GetComponent<GiGlassCamera>() == null) _cam.gameObject.AddComponent<GiGlassCamera>();
             }
             // The scope's camera gets the same light pass (GiCamera.Scope). It is the game's, made with the
             // raid's cameras; looked for now and then until found, by the component the game puts on it.
-            // (0.24.98) Sun Shadow Mode = RayTracedWorld needs it too: while the scope renders, the game's shadows come back.
-            bool rtWorld = GiConfig.RtSunShadowMode.Value == RtSunMode.RayTracedWorld;
-            // (0.24.120) "Ray-Traced Sun Shadows In Scopes": the scope traces its own sun rays (GiRtScope)
-            bool scopeSun = GiConfig.RtSunScopes.Value && GiConfig.RtTest.Value && GiConfig.RtSunShadows.Value && !NoSunMap;
-            if ((GiConfig.Scopes.Value || rtWorld || scopeSun || GiConfig.GlassSeeThrough.Value) && _scopeCam == null && Time.unscaledTime >= _nextScopeFind)
+            // Sun Shadow Mode = RayTracedWorld needs it too: while the scope renders, the game's shadows come back.
+            bool rtWorld = GiConfig.RtTest.Value;
+            // the scope traces its own sun rays (GiRtScope)
+            bool scopeSun = GiConfig.RtTest.Value && !NoSunMap;
+            if ((GiConfig.Scopes.Value || rtWorld || scopeSun || GiConfig.GlassSeeThrough.Value || GiConfig.LensRefl.Value) && _scopeCam == null && Time.unscaledTime >= _nextScopeFind)
             {
                 _nextScopeFind = Time.unscaledTime + 3f;
                 _scopeCam = FindScopeCamera();
                 if (_scopeCam != null && _scopeCam.GetComponent<GiScopeStamp>() == null) _scopeCam.gameObject.AddComponent<GiScopeStamp>();
             }
             if (_scopeCam != null && GiConfig.Scopes.Value && _scopeCam.GetComponent<GiCamera>() == null) _scopeCam.gameObject.AddComponent<GiCamera>().Scope = true;
-            if (_scopeCam != null && scopeSun && _scopeCam.GetComponent<GiRtScope>() == null) _scopeCam.gameObject.AddComponent<GiRtScope>();
-            if (_scopeCam != null && _scopeCam.GetComponent<GiGlassBlur>() == null) _scopeCam.gameObject.AddComponent<GiGlassBlur>();   // (0.24.124)
-            if (_scopeCam != null && _scopeCam.GetComponent<GiGlassSun>() == null) _scopeCam.gameObject.AddComponent<GiGlassSun>();   // (0.24.125)
+            // its lamp shadows too (maps without a sun included)
+            if (_scopeCam != null && rtWorld && _scopeCam.GetComponent<GiRtScope>() == null) _scopeCam.gameObject.AddComponent<GiRtScope>();
+            // its bounced light from the rays too ("Ray-Traced Light In Scopes": GiRtCamera.ScopeLightOn says when)
+            if (_scopeCam != null && rtWorld && GiConfig.Scopes.Value && _scopeCam.GetComponent<GiRtCamera>() == null) _scopeCam.gameObject.AddComponent<GiRtCamera>().Scope = true;
+            if (_scopeCam != null && _scopeCam.GetComponent<GiGlassCamera>() == null) _scopeCam.gameObject.AddComponent<GiGlassCamera>();
             GiSunWorld.Tick(this);
+            GiRtDynamic.Tick();
             if (GiConfig.AheadNow.Value)
             {
                 GiConfig.AheadNow.Value = false;
@@ -174,13 +192,17 @@ namespace TraceSix.Source
             // nothing (what the other voxel world lit would linger for many redos).
             if (_setUp && GiConfig.Enabled.Value && Sources != _sources && _pending == null && _lateSetUp == null)
             {
+                bool glass = ((Sources ^ _sources) & GlassSource) != 0;
                 VoxelScene.Reset();
                 GiLamps.Reset();
                 GiProbes.Refill();
+                if (glass) GiRt.Rebuild();   // (the ray-traced scene takes the glass when it is built)
                 _lateSetUp = StartCoroutine(SetUpLate("What is voxelised has been changed (full detail for the coarse voxels: " + (GiConfig.CoarseFull.Value ? "on" : "off")
-                    + ", collider-layer geometry: " + (GiConfig.ColliderLayer.Value ? "on" : "off") + ", lamp fixtures: " + (GiConfig.LampFixtures.Value ? "in" : "left out") + "): reading the map again. The indirect light drops out for some seconds and comes back."));
+                    + ", collider-layer geometry: " + (GiConfig.ColliderLayer.Value ? "on" : "off") + ", lamp fixtures: " + (GiConfig.LampFixtures.Value ? "in" : "left out")
+                    + ", see-through glass: " + (GiConfig.GlassSeeThrough.Value ? "on" : "off") + "): reading the map again" + (glass ? ", and building the ray-traced scene again" : "")
+                    + ". The indirect light drops out for some seconds and comes back."));
             }
-            GiProbes.SetGrid(GiConfig.Reach.Value * 4);
+            GiProbes.SetGrid(GiConfig.Reach.Value * 4, GiTest.Height8 ? 32 : GiConfig.Height.Value * 4);
             GiProbes.SetSlab(GiConfig.Layers.Value);
             if (GiConfig.UnderNow.Value)
             {
@@ -192,14 +214,16 @@ namespace TraceSix.Source
                 GiConfig.SpotNow.Value = false;
                 GiProbes.Spot(_cam);
             }
+            GiSpotAim.Tick(_cam);                                                // "Show Light Lookup Aim"
             bool watch = GiConfig.DebugLog.Value;
             if (watch) Watch();
             _sw.Restart();
             VoxelScene.Tick(_cam);
             GiLamps.Tick(_cam);
             GiProbes.Tick(_cam);
+            GiLens.DrawMap(_cam.transform.position);
             if (VoxelScene.StepLevel >= 0)
-                GiStartup.Note("voxel volume " + VoxelScene.StepLevel + (VoxelScene.StepKind == 1 ? " started" : VoxelScene.StepKind == 2 ? " drawn into" : " finished"));
+                GiStartup.Note((VoxelScene.StepLevel >= VoxelScene.AoLevel ? "fine AO cascade " + (VoxelScene.StepLevel - VoxelScene.AoLevel) : "voxel volume " + VoxelScene.StepLevel) + (VoxelScene.StepKind == 1 ? " started" : VoxelScene.StepKind == 2 ? " drawn into" : " finished"));
             if (watch)
             {
                 _prevOwnMs = (float)_sw.Elapsed.TotalMilliseconds;
@@ -224,10 +248,10 @@ namespace TraceSix.Source
 
         // Raid maps load as many additive scenes; this restarts on each one, then waits for the sky and the
         // player camera before taking the list of meshes to voxelise.
-        // (0.24.156) Without end: to 0.24.155 it gave up after 150 looks (5 min), and a long loading screen (the map's sky
-        // loaded, the player's camera not yet) left the whole raid without the mod. After 5 min it looks every 5 s.
-        // (1.0.1) The game world first, a static read: the sky search walks every object in the scene, and in the menu and
-        // the hideout - where this waits forever - it ran every 2 s, on or off ("tiny stutters around every 2 seconds").
+        // Without end: a long loading screen (the map's sky loaded, the player's camera not yet) must not leave the whole raid
+        // without the mod. After 5 min it looks every 5 s.
+        // The game world first, a static read: the sky search walks every object in the scene, and in the menu and
+        // the hideout - where this waits forever - it would run every 2 s, a small stutter each time.
         private IEnumerator WaitForRaid()
         {
             yield return new WaitForSeconds(5f);
@@ -275,8 +299,8 @@ namespace TraceSix.Source
         // The raid is over: let go of its map. The list of what is voxelised holds every mesh of the map and
         // every material on them (and through those their textures), and the voxel materials hold the textures
         // too. The game frees a map with Resources.UnloadUnusedAssets when it returns to the menu, and that
-        // leaves alone whatever a static field still reaches: kept until the next raid's set-up (as up to
-        // 0.23.0), the whole map stayed in memory in the menu, and beside the next map while that one loaded.
+        // leaves alone whatever a static field still reaches: kept until the next raid's set-up, the
+        // whole map stays in memory in the menu, and beside the next map while that one loads.
         private void EndRaid()
         {
             _raidSky = 0;
@@ -293,6 +317,8 @@ namespace TraceSix.Source
             GiLamps.Reset();
             GiEmission.Reset();
             GiGlass.Restore(true);
+            GiLens.Restore();
+            GiGameGlassShading.Restore(true);
             GiRt.EndRaid();
             Plugin.LogDetail("[TraceSix] The raid is over: the map's meshes, materials and lamps are let go of.");
             StartCoroutine(FreeUnused());
@@ -307,8 +333,8 @@ namespace TraceSix.Source
         }
 
         // The raid's world, read once: the game's ambient, its culling lists, the openings, the interior
-        // volumes, the lamps, the meshes. Each scene search in a frame of its own (they ran in one frame to
-        // 0.24.59: one long hitch eleven seconds into the raid), timed for the start-up report (GiStartup).
+        // volumes, the lamps, the meshes. Each scene search in a frame of its own (all in one frame = one
+        // long hitch some seconds into the raid), timed for the start-up report (GiStartup).
         private IEnumerator SetUpRaid()
         {
             _setUp = true;
@@ -336,11 +362,13 @@ namespace TraceSix.Source
             yield return null;
             sw.Restart();
             GiLamps.Collect();
-            GiEmission.Begin();      // (0.24.155) the lights' places, for which glowing surfaces give light
+            GiEmission.Begin();      // the lights' places, for which glowing surfaces give light
             GiStartup.Step("the lamps", sw);
             yield return null;
             sw.Restart();
-            GiGlass.Apply();         // (0.24.117) before the meshes: the glass goes into the ray tracing see-through
+            GiGlass.Apply();         // before the meshes: the glass goes into the ray tracing see-through
+            GiLens.Begin();          // the backport's scope glass
+            GiGameGlassShading.Begin();   // the game's window glass on TraceSix's shader
             GiStartup.Step("the glass", sw);
             yield return null;
             sw.Restart();
@@ -402,13 +430,12 @@ namespace TraceSix.Source
             catch (System.Exception) { return ""; }
         }
 
-        // (1.0.1) The game world the game registers (Singleton<GameWorld>): a static read, no scene search. Null in the menu.
+        // The game world the game registers (Singleton<GameWorld>): a static read, no scene search. Null in the menu.
         private static EFT.GameWorld World() => Singleton<EFT.GameWorld>.Instantiated ? Singleton<EFT.GameWorld>.Instance : null;
 
-        // (1.0.0) The raid is really there: its game world, with the map's name and the player in it. The sky and a camera
-        // were taken as the sign to 1.0.0 - in VR the headset camera is there all through the loading, and a Fika client's
-        // map loads late: his player's Customs raid was read 40 log lines before the game said "Location: Customs" - ONE
-        // mesh, the whole raid lit with an empty voxel world (light through every wall).
+        // The raid is really there: its game world, with the map's name and the player in it. The sky and a camera are no sign
+        // of it: in VR the headset camera is there all through the loading, and a Fika client's map loads late - read too
+        // early, the map is one mesh and the whole raid is lit through an empty voxel world (light through every wall).
         private static bool RaidReady()
         {
             try

@@ -1,3 +1,11 @@
+// TraceSix - global illumination for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -9,8 +17,8 @@ using UnityEngine.Rendering;
 
 namespace TraceSix.Source
 {
-    // Hardware ray-traced indirect light (route B; native/TraceSixRT.cpp does the D3D12 part). Phase 0 (0.24.61)
-    // measured the trace; phase 1 (0.24.62) lights the rays' ends; phase 2 (0.24.66) denoises it. Switched on in a raid ("Ray Tracing Test",
+    // Hardware ray-traced indirect light (route B; native/TraceSixRT.cpp does the D3D12 part). Phase 0
+    // measured the trace; phase 1 lights the rays' ends; phase 2 denoises it. Switched on in a raid ("Ray Tracing Test",
     // "Trace Rays"): this mod's own list of full-detail meshes (the voxel world's) plus the terrain, made into
     // triangles here, is handed to the native side, which reads their triangles off the GPU and builds the ray
     // tracing structures in one go on the render thread - the game stops for that, once a raid. Then every frame
@@ -25,12 +33,13 @@ namespace TraceSix.Source
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtSetVerbose(int on);
         // The native exports this DLL calls, as they are now: a TraceSixRT.dll left over from an older build would read
         // the arguments wrongly (a pointer taken for a count), so one that does not say this number is not used.
-        private const int ApiVersion = 23;   // (18 = 0.24.120: RtSetScope; 19 = 0.24.125: RtSetExtraSun; 20 = 0.24.128: RtSetExtraRefl; 21 = 0.24.136: RtSetExtraRide;
-                                             //  22 = 0.24.155: RtSetMaterials takes TileFloats a tile - the glow's tile and strength; 23 = 0.24.159: RtSetVerbose)
-        private const int TileFloats = 12;   // (0.24.155) per atlas tile in the table: tiling / offset; cutoff, alpha-tested, painted, glass; glow tile, glow strength, 0, 0
+        private const int ApiVersion = 34;   // the native side's RtApiVersion (GISixRT.cpp): raised whenever an export's arguments change
+        private const int TileFloats = 12;   // per atlas tile in the table: tiling / offset; cutoff, alpha-tested, painted, glass; glow tile, glow strength, 0, 0
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern int RtSceneReady();
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         private static extern void RtSetScene(MeshDesc[] meshes, int meshCount, int[] subs, int subCount, int[] instMesh, float[] instMat, int[] instFlags, int instCount);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void RtSetWindMeshes(int[] desc, int descInts, int[] kinds, int kindCount);   // before RtSetScene
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         private static extern void RtSetVariants(int[] varMesh, int[] varFirst, int varCount, int[] varTiles, int tileCount, int[] instVar, int instCount);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
@@ -39,6 +48,9 @@ namespace TraceSix.Source
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtSetRefl(int slot, IntPtr reflO, IntPtr reflD, IntPtr hit, IntPtr pick, IntPtr cell, IntPtr col);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtSetExtra(int slot, IntPtr alb, IntPtr sunO, IntPtr sunOut, IntPtr lampO, IntPtr sunTint);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtSetScope(int slot, IntPtr sunO, IntPtr sunOut, IntPtr sunTint, float[] c);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtSetScopeLamps(int slot, IntPtr lampO, float[] lamps, int count);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void RtSetScopeLight(int slot, IntPtr rayO, IntPtr rayD, IntPtr rayV, IntPtr open, IntPtr[] outs, float[] c, float[] lamps, int count);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtSetMaterials(IntPtr atlas, IntPtr atlasLow, int tileSize, int cols, float[] tiles, int tileCount);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern int RtPopLog(byte[] buf, int cap);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtUpdateInstances(int count, int[] index, float[] mats);
@@ -51,36 +63,39 @@ namespace TraceSix.Source
         {
             public IntPtr vb, ib;
             public int stride, posOffset, posFormat, vertexCount, index32, firstSub, subCount;
-            public int uvStride, uvOffset, uvFormat;   // (0.24.89) the texture coordinate: 0 = none, 1 float32, 2 float16, 3 unorm16
+            public int uvStride, uvOffset, uvFormat;   // the texture coordinate: 0 = none, 1 float32, 2 float16, 3 unorm16
             public IntPtr uvVb;                        //   and its stream's buffer
-            public int colStride, colOffset, colFormat; // (0.24.94) the vertex colour (painted materials' layer weights): 0 = none,
+            public int colStride, colOffset, colFormat; // the vertex colour (painted materials' layer weights): 0 = none,
             public IntPtr colVb;                        //   1 unorm8, 2 float32, 3 float16, 4 unorm16; and its stream's buffer
         }
 
-        // (0.24.94) One tile of the material atlas: a material and which of its colour textures - -1 = _MainTex x _Color (or
+        // One tile of the material atlas: a material and which of its colour textures - -1 = _MainTex x _Color (or
         // _Color alone), 0..2 = a painted material's layer _MainTexN x _ColorN.
-        // glass: (0.24.117) see-through, tints the sun. (0.24.155) layer -2 = the material's GLOW tile (GiEmission; RTGLOWTILE);
+        // glass: see-through, tints the sun. layer -2 = the material's GLOW tile (GiEmission; RTGLOWTILE);
         // glow1 = on a colour tile, its glow tile + 1 (0 = it does not glow)
-        private struct TileSrc { public Material mat; public int layer; public bool glass; public int glow1; }
+        private struct TileSrc { public Material mat; public int layer; public bool glass, game, cloth; public int glow1; }
 
         private static bool _tried, _loaded, _ready, _building, _saidStatus;
         private static IntPtr _func;
         private static int _raid, _builtFor;
+        private static int _gen;   // raised when the scene is let go of: a build started before it stops
         private static readonly byte[] _buf = new byte[2048];
         // The terrain as triangles: meshes of this mod's own, kept until the raid is over (the build reads them on
         // the render thread).
         private static readonly List<Mesh> _terrain = new List<Mesh>();
 
-        // (0.24.89) "Ray-Traced Textures": the materials' atlas and its eighth-size copy, held until the native side has
+        // "Ray-Traced Textures": the materials' atlas and its eighth-size copy, held until the native side has
         // copied them at the build (then let go); the tile size and tiles a row it was made with (0 = none this raid).
         private static RenderTexture _atlas, _atlasLow;
         internal static int AtlasTile, AtlasCols;
-        // (0.24.95) "Log Surface Ahead": the materials each mesh's first use handed the ray tracing, by mesh id (names and
+        // gSunP.z's light-ray part: 2 = the light rays (and the light cells') leave out objects with cutouts (SixBench's test).
+        internal static float LightCutoutBits() { return GiTest.RtLightPastCutouts ? 2f : 0f; }
+        // "Log Surface Ahead": the materials each mesh's first use handed the ray tracing, by mesh id (names and
         // ids only - nothing here keeps the map's assets alive past the raid)
         private static readonly Dictionary<int, string> _firstMats = new Dictionary<int, string>();
         // ... and which of its submeshes the ray-traced scene really holds (decals and non-solid ones are left out)
         private static readonly Dictionary<int, bool[]> _tracedSolid = new Dictionary<int, bool[]>();
-        // (0.24.81) The doors' parts in the scene: their instance index, their transform, the matrix last handed over.
+        // The doors' parts in the scene: their instance index, their transform, the matrix last handed over.
         // Each frame those that moved go to the native side, which refreshes the top level in place before the trace:
         // a door opening lets the rays (and the sun and lamps) through its doorway as it swings.
         private struct DoorPart { public int index; public Transform t; public Matrix4x4 sent; }
@@ -90,11 +105,32 @@ namespace TraceSix.Source
 
         public static IntPtr Func => _func;
         public static bool Ready => _loaded && _ready;
+        // the rays may light the picture and own its shadows (GiRtScope): not in VR (GiConfig.RtVr, fixed off), where the scene
+        // is read in for the light cells alone (Ray-Traced Light Cells) and every eye keeps the game's shadows
+        internal static bool PictureRays
+        {
+            get { Camera rc = GiRaid.Cam; return rc == null || !rc.stereoEnabled || (GiConfig.VrSupport.Value && GiConfig.RtVr.Value); }
+        }
         // The ray-traced light lights the picture this frame (GiRtCamera): GiCamera leaves its own last pass out.
         public static bool Applying;
-        // (0.24.115) the frame whose share of the lamps' light that gets through (RTLAMPTEMPORAL) was last made: GiLightPass lays it
+        // The rays run on the picture's camera this frame (the sun's, the lamps', the reflections'; the light rays only while
+        // Applying): GiTest's rows for them
+        public static bool Tracing;
+        // See-through glass parts in the ray-traced scene (this raid's build): the sun's rays can take their colour
+        internal static int GlassParts;
+        // the frame whose share of the lamps' light that gets through (RTLAMPTEMPORAL) was last made: GiLightPass lays it
         // into the lamps' light the frame after
         public static int LampVisFrame = -10;
+        // the last frame the lamps' rays were wanted but skipped, no lit lamp reaching the view (GiLightPass keeps the lamps meanwhile)
+        public static int LampIdleFrame = -10;
+        // the main picture's share and the camera it was made with, as last handed to the light pass: GiRtScope puts them
+        // back after its own picture's lighting
+        internal static RenderTexture LampVisTex;
+        internal static Matrix4x4 LampVisW2V;
+        internal static Vector4 LampVisUV;
+
+        // (GiGpuTimer: the same DLL)
+        internal static bool LoadNative() => Load();
 
         private static bool Load()
         {
@@ -136,11 +172,12 @@ namespace TraceSix.Source
             if (!_loaded) { if (!GiConfig.RtTest.Value || raid == 0) return; }
             else
             {
-                // (0.24.159) the native side's every-300-frames GPU time / video memory lines: only with Debug Log
+                // the native side's every-300-frames GPU time / video memory lines: only with Debug Log
                 int verbose = GiConfig.DebugLog.Value ? 1 : 0;
                 if (verbose != _verbose) { _verbose = verbose; RtSetVerbose(verbose); }
                 Drain();
-                _ready = RtSceneReady() != 0;
+                // (_builtFor: a scene let go of mid-raid still reads ready until the render thread has dropped it)
+                _ready = _builtFor != 0 && RtSceneReady() != 0;
                 if (!_ready && _builtFor == raid && raid != 0) GiStartup.Note("the ray-traced scene building (render thread: the game waits)");
                 int status = RtStatus();
                 if (status < 0 && !_saidStatus)
@@ -149,19 +186,24 @@ namespace TraceSix.Source
                     Plugin.MyLog.LogWarning("[TraceSix] Ray tracing: off (native status " + status + ", the reason is in the line above).");
                 }
                 if (status < 0) return;
-                if (_ready) FollowDoors();
+                // the doors and trees moved in the scene only while something traces it (it stays built with Ray Tracing or TraceSix
+                // switched off mid-raid); what moved meanwhile is sent the frame they come back on, before its trace
+                bool tracing = _ready && GiConfig.RtTest.Value && !GiTest.RtOff && GiConfig.On;
+                if (tracing) FollowDoors();
+                if (tracing) { Camera tc = GiRaid.Cam != null ? GiRaid.Cam : Camera.main; if (tc != null) GiRtTrees.Follow(tc.transform.position); }
                 if (_ready && _atlas != null) ReleaseAtlas();   // (the native side has its own copy now)
             }
             if (!GiConfig.RtTest.Value || raid == 0 || !worldRead || _building || _builtFor == raid || VoxelScene.Collecting) return;
-            // (0.24.158) in VR the rays run only with "Ray Tracing In VR (EXPERIMENTAL)": without it the map is not read in
-            // (the pause and the ~1 GB). Turned on mid-raid, it is read in then.
+            // in VR the rays run only for the light cells, "Ray-Traced Light Cells" (PictureRays false: the picture keeps the cells' light
+            // and the game's shadows), or with GiConfig.RtVr (fixed off): without them the map is not read in (the pause and the ~1 GB).
+            // Turned on mid-raid, it is read in then.
             Camera rc = GiRaid.Cam;
-            if (rc != null && rc.stereoEnabled && !(GiConfig.VrSupport.Value && GiConfig.RtVr.Value))
+            if (rc != null && rc.stereoEnabled && !(GiConfig.VrSupport.Value && (GiConfig.RtVr.Value || GiConfig.RtCells.Value)))
             {
                 if (_saidVrSkip != raid)
                 {
                     _saidVrSkip = raid;
-                    Plugin.MyLog.LogInfo("[TraceSix] Ray tracing: VR, and Ray Tracing In VR (EXPERIMENTAL) is off - the map is not read in for the rays; VR keeps the voxel light.");
+                    Plugin.MyLog.LogInfo("[TraceSix] Ray tracing: VR, and Ray-Traced Light Cells is off - the map is not read in for the rays; VR keeps the voxel light.");
                 }
                 return;
             }
@@ -172,14 +214,14 @@ namespace TraceSix.Source
 
         // The door parts that moved since last handed over (a few hundredths of a millimetre or a turn of that order
         // count): to the native side, for the next trace.
-        // (0.24.82) Only doors within DoorReach of the camera: on Streets the bots open doors all over the map, and each
+        // Only doors within DoorReach of the camera: on Streets the bots open doors all over the map, and each
         // moving door costs a refresh of the whole top level; a far one is caught up once the player comes near.
         public static float DoorReach = 60f;
         internal static int LastDoorsSent;
         private static void FollowDoors()
         {
             int n = 0;
-            Camera cam = GiRaid.Cam != null ? GiRaid.Cam : Camera.main;   // (0.24.143: in VR Camera.main can be the menu's)
+            Camera cam = GiRaid.Cam != null ? GiRaid.Cam : Camera.main;   // (in VR Camera.main can be the menu's)
             Vector3 cp = cam != null ? cam.transform.position : Vector3.zero;
             float reach2 = DoorReach * DoorReach;
             for (int i = 0; i < _doors.Count; i++)
@@ -220,15 +262,21 @@ namespace TraceSix.Source
         // rayV = the reuse rays' ends (zero = none), open = which cells hold light (zero = no cell reads checked). Then event
         // 16 + slot starts the trace, 20 + slot collects it.
         public static void SetFrame(int slot, IntPtr rayO, IntPtr rayD, IntPtr rayV, IntPtr open, IntPtr[] outs, float[] c, float[] lamps) => RtSetFrame(slot, rayO, rayD, rayV, open, outs, c, lamps);
-        // (0.24.86) "Ambient Occlusion" = RayTraced: the AO rays' starts and normals, and where the AO goes (zero = none)
+        // "Ambient Occlusion" = RayTraced: the AO rays' starts and normals, and where the AO goes (zero = none)
         public static void SetAo(int slot, IntPtr aoO, IntPtr aoN, IntPtr ao) => RtSetAo(slot, aoO, aoN, ao);
-        // (0.24.87) ReflectSix's off-screen reflection rays and where their ends go (zero = none)
+        // ReflectSix's off-screen reflection rays and where their ends go (zero = none)
         public static void SetRefl(int slot, IntPtr reflO, IntPtr reflD, IntPtr hit, IntPtr pick, IntPtr cell, IntPtr col) => RtSetRefl(slot, reflO, reflD, hit, pick, cell, col);
-        // (0.24.89) the light rays' hit colours out; the sun's shadow rays in and its shadow out (zero = none)
+        // the light rays' hit colours out; the sun's shadow rays in and its shadow out (zero = none)
         public static void SetExtra(int slot, IntPtr alb, IntPtr sunO, IntPtr sunOut, IntPtr lampO, IntPtr sunTint) => RtSetExtra(slot, alb, sunO, sunOut, lampO, sunTint);
-        // (0.24.120) the scope's sun rays (GiRtScope): events 28 / 32 + slot
+        // the scope's sun rays (GiRtScope): events 28 / 32 + slot
         public static void SetScope(int slot, IntPtr sunO, IntPtr sunOut, IntPtr sunTint, float[] c) => RtSetScope(slot, sunO, sunOut, sunTint, c);
-        // (0.24.137: the native side's extra sets 1 - 3 - the glass's sun and reflection rays, RtSetExtraSun / RtSetExtraRefl /
+        // the scope's lamp shadow rays (GiRtScope; IntPtr.Zero / 0 = none) and the lamp list they pick from
+        public static void SetScopeLamps(int slot, IntPtr lampO, float[] lamps, int count) => RtSetScopeLamps(slot, lampO, lamps, count);
+        // "Ray-Traced Light In Scopes": the scope camera's light rays (GiRtCamera.Scope), traced by events 72 / 76 + slot
+        public static void SetScopeLight(int slot, IntPtr rayO, IntPtr rayD, IntPtr rayV, IntPtr open, IntPtr[] outs, float[] c, float[] lamps, int count)
+            => RtSetScopeLight(slot, rayO, rayD, rayV, open, outs, c, lamps, count);
+        public const int ScopeLightIssue = 72, ScopeLightCollect = 76;
+        // (the native side's extra sets 1 - 3 - the glass's sun and reflection rays, RtSetExtraSun / RtSetExtraRefl /
         // RtSetExtraRide - are no longer used: the glass has no ray tracing)
 
         // "Cell Reads Check Visibility": which light cells hold light, for the D3D12 side (TraceSixProbes CELLOPEN: a texel
@@ -256,23 +304,32 @@ namespace TraceSix.Source
         public static void EndRaid()
         {
             if (_loaded && _builtFor != 0) GL.IssuePluginEvent(_func, 3);
+            _gen++;
             _builtFor = 0;
             _ready = false;
             _doors.Clear();
+            GiRtTrees.Clear();
             _firstMats.Clear();
             _tracedSolid.Clear();
             GiSunWorld.Forget(false);   // (the map's renderers go with the raid)
+            GiRtDynamic.EndRaid();
+            GiRtFogMap.EndRaid();
+            GiRtCells.EndRaid();
             foreach (Mesh m in _terrain) if (m != null) UnityEngine.Object.Destroy(m);
             _terrain.Clear();
             ReleaseAtlas();
             AtlasTile = AtlasCols = 0;
         }
 
-        // (0.24.95) "Log Surface Ahead": everything about the meshes under the crosshair that decides their colour - each
+        // Something the scene is built with changed mid-raid (GiRaid: the see-through glass): let go of as at the raid's end;
+        // Tick builds it again once the map has been read again.
+        internal static void Rebuild() => EndRaid();
+
+        // "Log Surface Ahead": everything about the meshes under the crosshair that decides their colour - each
         // material's shader, keywords and properties, what the renderer overrides per object (a property block), the mesh's
         // vertex colours, and which materials the ray tracing took for that mesh (its first use). For surfaces whose
         // ray-traced colour differs from the game's.
-        // (0.24.103) "Log Character Meshes": the native side's buffer-sharing test, on the render thread (event 40).
+        // "Log Character Meshes": the native side's buffer-sharing test, on the render thread (event 40).
         internal static void ProbeShareBuffer()
         {
             if (!_loaded) { Plugin.MyLog.LogInfo("[TraceSixRT] Buffer sharing: the native part is not loaded."); return; }
@@ -335,10 +392,14 @@ namespace TraceSix.Source
         internal static void Surface(Camera cam)
         {
             Vector3 ro = cam.transform.position, rd = cam.transform.forward;
-            // the nearest collider past your own body and gun
+            // the nearest collider past your own body and gun - not the map's invisible border walls or trigger boxes (Lighthouse's
+            // stand in front of the rocks by the sea)
             Collider col = null;
             float dist = 300f;
-            foreach (RaycastHit h in Physics.RaycastAll(ro, rd, 300f, ~0, QueryTriggerInteraction.Ignore))
+            int seen = ~0, border = LayerMask.NameToLayer("LevelBorder"), triggers = LayerMask.NameToLayer("Triggers");
+            if (border >= 0) seen &= ~(1 << border);
+            if (triggers >= 0) seen &= ~(1 << triggers);
+            foreach (RaycastHit h in Physics.RaycastAll(ro, rd, 300f, seen, QueryTriggerInteraction.Ignore))
                 if (h.distance > 0.8f && h.distance < dist) { dist = h.distance; col = h.collider; }
             bool hitSome = col != null;
             Vector3 p = ro + rd * dist;
@@ -364,20 +425,30 @@ namespace TraceSix.Source
                 if (hitSome ? !b.Contains(p) : !b.IntersectRay(ray)) continue;
                 found.Add(r);
             }
+            // the hit collider's own renderer before them (on its object, or drawing its mesh): the largest there, it was
+            // left off the list
+            Mesh colMesh = (col as MeshCollider)?.sharedMesh;
+            int Rank(Renderer r)
+            {
+                if (hitSome && (r.gameObject == col.gameObject
+                                || colMesh != null && r is MeshRenderer && r.GetComponent<MeshFilter>()?.sharedMesh == colMesh)) return 0;
+                return InTracedScene(r) ? 1 : 2;
+            }
             found.Sort((a, b) =>
             {
-                int ka = InTracedScene(a) ? 0 : 1, kb = InTracedScene(b) ? 0 : 1;
+                int ka = Rank(a), kb = Rank(b);
                 return ka != kb ? ka.CompareTo(kb) : Vol(a.bounds).CompareTo(Vol(b.bounds));
             });
+            const int listed = 16;
             if (found.Count == 0) sb.Append("\n  no renderer there.");
             if (hitSome) AppendGround(sb, p);
             var block = new MaterialPropertyBlock();
-            for (int n = 0; n < found.Count && n < 16; n++)
+            for (int n = 0; n < found.Count && n < listed; n++)
             {
                 Renderer r = found[n];
                 sb.Append("\n  RENDERER '").Append(PathOf(r.transform)).Append("' (").Append(r.GetType().Name).Append(", layer ")
                   .Append(LayerMask.LayerToName(r.gameObject.layer)).Append(", ").Append(r.bounds.size.ToString("F1")).Append(" m)");
-                // (0.24.116) its sun shadow: as the game has it, the game's culling, RayTracedWorld
+                // its sun shadow: as the game has it, the game's culling, RayTracedWorld
                 sb.Append("\n    shadow ").Append(r.shadowCastingMode).Append(", ").Append(r.enabled ? "enabled" : "DISABLED")
                   .Append(r.forceRenderingOff ? ", not drawn (forceRenderingOff)" : "")
                   .Append(r.gameObject.activeInHierarchy ? "" : ", its object INACTIVE")
@@ -462,7 +533,14 @@ namespace TraceSix.Source
                     }
                 }
             }
-            if (found.Count > 6) sb.Append("\n  ... ").Append(found.Count - 6).Append(" more renderers there (larger).");
+            if (found.Count > listed) sb.Append("\n  ... ").Append(found.Count - listed).Append(" more renderers there (larger).");
+            // which meshes there the light's world (voxels and the ray-traced scene) took, and why the rest are out
+            GiObjectLight.Describe(sb);   // the game's ambient on loot, bodies and hands
+            sb.Append('\n');
+            GiCloth.Describe(sb);
+            sb.Append('\n');
+            GiGameGlass.Describe(sb);
+            if (hitSome) VoxelScene.Explain(new[] { p }, sb);
             Plugin.MyLog.LogInfo(sb.ToString());
         }
 
@@ -505,19 +583,20 @@ namespace TraceSix.Source
             _atlas = _atlasLow = null;
         }
 
-        // (0.24.89) The materials' atlas for the ray tracing: a tile per material (its colour texture at the mip that fits x its
+        // The materials' atlas for the ray tracing: a tile per material (its colour texture at the mip that fits x its
         // tint, as the voxels take it; and its alpha), tile t at column t % cols, row t / cols; then an eighth-size copy (three
         // halvings: each tile stays inside its own cell). Drawn tile by tile into a tile-sized target and copied into place, a
         // few hundred a frame. Out: the tile table, 8 floats a tile (tiling, offset; cutoff, alpha-tested, 0, 0).
-        private static int tinted;   // (0.24.101) tiles drawn with a TINTMASK paint mask, for the log
+        private static int tinted;   // tiles drawn with a TINTMASK paint mask, for the log
+        private static int clothCuts;   // tiles cut by the cloth shader's own test (VoxelScene.ClothCut), for the log
         private static IEnumerator BuildAtlas(List<TileSrc> mats, int tile, Action<int, int, float[]> done)
         {
             int cols = Mathf.Max(1, 4096 / tile), maxRows = Mathf.Max(1, 8192 / tile);
             int count = Mathf.Min(mats.Count, cols * maxRows);
-            // (a painted material's three layers stay together; (0.24.155) and a colour tile with its glow tile)
+            // (a painted material's three layers stay together; and a colour tile with its glow tile)
             while (count > 0 && count < mats.Count && (mats[count].layer > 0 || mats[count].layer == -2)) count--;
             int rows = (count + cols - 1) / cols;
-            tinted = 0;
+            tinted = 0; clothCuts = 0;
             var mat = GiSkyAmbient.NewProbesMaterial();
             int pass = mat.FindPass("RTTILE"), glowPass = mat.FindPass("RTGLOWTILE");
             if (count == 0 || pass < 0) { UnityEngine.Object.Destroy(mat); done(0, 0, null); yield break; }
@@ -540,7 +619,7 @@ namespace TraceSix.Source
                 int layer = mats[t].layer;
                 if (layer == -2)
                 {
-                    // (0.24.155) a glow tile: the glow over its peak (the colour tile's entry carries the peak)
+                    // a glow tile: the glow over its peak (the colour tile's entry carries the peak)
                     GiEmission.Glow g = GiEmission.Of(src);
                     mpb.SetTexture("_GiTileTex", g != null && g.tex0 != null ? g.tex0 : Texture2D.whiteTexture);
                     mpb.SetTexture("_GiTileTex1", g != null && g.tex1 != null ? g.tex1 : Texture2D.whiteTexture);
@@ -561,7 +640,7 @@ namespace TraceSix.Source
                     data[t * TileFloats + 8] = -1f;
                     continue;
                 }
-                string texProp = layer < 0 ? "_MainTex" : "_MainTex" + layer, colProp = layer < 0 ? "_Color" : "_Color" + layer;
+                string texProp = layer < 0 ? VoxelScene.ColourTexProp(src) : "_MainTex" + layer, colProp = layer < 0 ? VoxelScene.ColourTintProp(src) : "_Color" + layer;
                 Texture tex = src != null && src.HasProperty(texProp) ? src.GetTexture(texProp) as Texture2D : null;
                 Color tint = src != null && src.HasProperty(colProp) ? src.GetColor(colProp) : Color.white;
                 if (tint.r + tint.g + tint.b < 0.003f && tex != null) tint = Color.white;   // (a black tint on a textured surface: the game ignores it, as VoxMat; without a texture it is the colour)
@@ -570,13 +649,18 @@ namespace TraceSix.Source
                 mpb.SetColor("_GiTileColor", tint);
                 mpb.SetFloat("_GiTileLod", tex != null ? Mathf.Max(0f, Mathf.Log(Mathf.Max(tex.width, tex.height) / (float)tile, 2f)) : 0f);
                 mpb.SetFloat("_GiTileSize", tile);
-                // (0.24.101) TINTMASK: the paint laid over through its mask, as the game does (VoxelScene.TintMasked)
+                // TINTMASK: the paint laid over through its mask, as the game does (VoxelScene.TintMasked)
                 Texture mask = layer < 0 && VoxelScene.TintMasked(src) ? src.GetTexture("_TintMask") : null;
                 mpb.SetTexture("_GiTileMask", mask != null ? mask : Texture2D.whiteTexture);
                 Color paint = mask != null ? src.GetColor("_BaseTintColor") : Color.clear;
                 mpb.SetVector("_GiTileTint", new Vector4(paint.r, paint.g, paint.b, mask != null ? 1f : 0f));
                 mpb.SetFloat("_GiTileMaskLod", mask != null ? Mathf.Max(0f, Mathf.Log(Mathf.Max(mask.width, mask.height) / (float)tile, 2f)) : 0f);
                 if (mask != null) tinted++;
+                // the cloth shader's own cut (VoxelScene.ClothCut): RTTILE's alpha = the share the game keeps, cutoff 0.5 below
+                bool clothCut = layer < 0 && src != null && VoxelScene.ClothCut(src);
+                mpb.SetTexture("_GiTileCutMask", clothCut ? VoxelScene.ClothMask(src) : Texture2D.whiteTexture);
+                mpb.SetVector("_GiTileCut", clothCut ? new Vector4(1f, src.GetFloat("_CutOff"), VoxelScene.ClothMaskScale(src), tint.a) : Vector4.zero);
+                if (clothCut) clothCuts++;
                 cb.SetRenderTarget(one);
                 cb.DrawProcedural(Matrix4x4.identity, mat, pass, MeshTopology.Triangles, 3, 1, mpb);
                 cb.CopyTexture(one, 0, 0, 0, 0, tile, tile, _atlas, 0, 0, (t % cols) * tile, (t / cols) * tile);
@@ -584,23 +668,36 @@ namespace TraceSix.Source
                 bool cut = !glassTile && layer < 0 && src != null && VoxelScene.Cutout(src);
                 int f = t * TileFloats;
                 data[f] = sc.x; data[f + 1] = sc.y; data[f + 2] = of.x; data[f + 3] = of.y;
-                data[f + 4] = glassTile ? 1f : cut ? (src.HasProperty("_Cutoff") ? src.GetFloat("_Cutoff") : 0.5f) : 0f;
-                data[f + 5] = cut ? 1f : 0f;
+                // the game's coloured glass (GiGameGlass): x its opacity (x the texel's alpha in GlassThrough), y 1 = the game's -
+                // no mortar, never stops a reflection ray
+                bool gameGlass = glassTile && mats[t].game;
+                data[f + 4] = gameGlass ? GiGameGlass.Strength(src) : glassTile ? 1f : clothCut ? 0.5f
+                             : cut ? (src.HasProperty("_Cutoff") ? src.GetFloat("_Cutoff") : 0.5f) : 0f;
+                data[f + 5] = cut || gameGlass ? 1f : 0f;
                 data[f + 6] = layer == 0 ? 1f : 0f;   // (a painted material's first layer: the kernel mixes it with the next two)
-                data[f + 7] = glassTile ? 1f : 0f;    // (0.24.117) glass: every ray passes it, the sun's takes its colour (x: all of it)
-                // (0.24.155) its glow tile (-1 none, or past what the atlas holds) and the glow's strength (the tile x it)
+                data[f + 7] = glassTile ? 1f : 0f;    // glass: every ray passes it, the sun's takes its colour (x: all of it)
+                // its glow tile (-1 none, or past what the atlas holds) and the glow's strength (the tile x it)
                 int gt = mats[t].glow1 - 1;
                 GiEmission.Glow gl = gt >= 0 && gt < count ? GiEmission.Of(src) : null;
                 data[f + 8] = gl != null ? gt : -1f;
                 data[f + 9] = gl != null ? gl.peak : 0f;
+                // glass (never glows): yzw = its specular colour - the green the game gives the glass, taken into its hue as the
+                // picture's glass takes it (GlassThrough)
+                if (glassTile && src != null)
+                {
+                    Color glassSpec = gameGlass ? Color.clear : src.HasProperty("_SpecColor") ? src.GetColor("_SpecColor") : Color.white;   // (clear: none)
+                    data[f + 9] = glassSpec.r; data[f + 10] = glassSpec.g; data[f + 11] = glassSpec.b;
+                }
+                // cloth (GiCloth; never glass): a hit on its side turned from the sun gets the sun on its far side (GISixRTTrace SunHit)
+                else if (mats[t].cloth) data[f + 11] = 1f;
                 if ((t & 255) == 255)
                 {
-                    Graphics.ExecuteCommandBuffer(cb);
+                    GiGpuTimer.Run(cb);
                     cb.Clear();
                     yield return null;
                 }
             }
-            Graphics.ExecuteCommandBuffer(cb);
+            GiGpuTimer.Run(cb);
             cb.Release();
             // the eighth-size copy: three halvings, each a 2 x 2 average (bilinear exactly between texels)
             RenderTexture a = Make("TraceSixRT Atlas Half", cols * tile / 2, rows * tile / 2), b = Make("TraceSixRT Atlas Quarter", cols * tile / 4, rows * tile / 4);
@@ -613,7 +710,7 @@ namespace TraceSix.Source
             done(count, cols, data);
         }
 
-        // (0.24.155) the mip of a texture that fits a tile (0 for none: white)
+        // the mip of a texture that fits a tile (0 for none: white)
         private static float Lod(Texture tex, int tile) => tex != null ? Mathf.Max(0f, Mathf.Log(Mathf.Max(tex.width, tex.height) / (float)tile, 2f)) : 0f;
 
         private static void Drain()
@@ -673,6 +770,7 @@ namespace TraceSix.Source
         // over frames (4 ms of each).
         private static IEnumerator Build(int raid)
         {
+            int gen = _gen;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var index = new Dictionary<Mesh, int>();
             var meshes = new List<Mesh>();
@@ -680,9 +778,8 @@ namespace TraceSix.Source
             var cut = new List<bool[]>();
             var instMesh = new List<int>();
             var instMat = new List<float>();
-            var instFlags = new List<int>();   // 1 = part of a lamp's own fixture: lamp shadow rays look past it; 2 = (0.24.98) it
-                                               // keeps the game's sun shadow in RayTracedWorld (GiSunWorld.KeepsGameShadow)
-            // (0.24.89) "Ray-Traced Textures": each submesh's material tile (at the mesh's first use, as its cutouts), the
+            var instFlags = new List<int>();   // 1 = part of a lamp's own fixture: lamp shadow rays look past it; 4 = has cutouts (SixBench's test)
+            // "Ray-Traced Textures": each submesh's material tile (at the mesh's first use, as its cutouts), the
             // materials in tile order - those whose colour is a texture x tint, or a tint alone; the painted 3-layer ones
             // (mixed by vertex colour) and the terrain keep the voxels' colour
             bool textures = GiConfig.RtTextures.Value;
@@ -690,14 +787,15 @@ namespace TraceSix.Source
             var tileIndex = new Dictionary<long, int>();
             var tileMats = new List<TileSrc>();
             int painted = 0, glowTiles = 0;
-            // (0.24.155) glow: the copy that glows (a glow tile of its own after its colour tile); the same material on a mesh
+            // glow: the copy that glows (a glow tile of its own after its colour tile); the same material on a mesh
             // beside a lamp or in a fixture takes the copy that does not - a tile entry of its own, a variant where it differs
             int TileFor(Material mat, bool glow)
             {
                 if (!textures || mat == null) return -1;
                 int kind = VoxelScene.ColourKind(mat);   // (0 tint only, 1 _MainTex, 2 three painted layers; 3 decals: left out)
                 if (kind != 0 && kind != 1 && kind != 2) return -1;
-                bool isGlass = GiGlass.IsGlass(mat);
+                bool game = GiGameGlass.Takes(mat);   // the game's coloured glass: see-through like ours
+                bool isGlass = game || GiGlass.IsGlass(mat);
                 bool glows = glow && kind != 2 && !isGlass && GiEmission.Of(mat) != null;
                 long key = (long)mat.GetInstanceID() * 2 + (glows ? 1 : 0);
                 if (tileIndex.TryGetValue(key, out int t)) return t;
@@ -705,19 +803,20 @@ namespace TraceSix.Source
                 tileIndex[key] = t;
                 if (kind == 2)
                 {
-                    for (int layer = 0; layer < 3; layer++) tileMats.Add(new TileSrc { mat = mat, layer = layer });
+                    for (int layer = 0; layer < 3; layer++) tileMats.Add(new TileSrc { mat = mat, layer = layer, cloth = GiCloth.IsCloth(mat) });
                     painted++;
                 }
                 else
                 {
-                    tileMats.Add(new TileSrc { mat = mat, layer = -1, glass = isGlass, glow1 = glows ? t + 2 : 0 });
+                    tileMats.Add(new TileSrc { mat = mat, layer = -1, glass = isGlass, game = game, cloth = !isGlass && GiCloth.IsCloth(mat),
+                                               glow1 = glows ? t + 2 : 0 });
                     if (glows) { tileMats.Add(new TileSrc { mat = mat, layer = -2 }); glowTiles++; }
                 }
                 return t;
             }
             int fixtures = 0;
             int decals = 0;
-            // (0.24.102) copies of a mesh placed with other materials than its first copy (a red dumpster beside a blue one):
+            // copies of a mesh placed with other materials than its first copy (a red dumpster beside a blue one):
             // each set of tiles is a variant - its own geometry-table rows on the native side, the mesh's geometry
             var instVar = new List<int>();
             var varMesh = new List<int>();
@@ -725,10 +824,12 @@ namespace TraceSix.Source
             var varIndex = new Dictionary<string, int>();
             int varCopies = 0;
             _doors.Clear();
+            GiRtTrees.Clear();
+            var windKinds = new Dictionary<int, int[]>();   // a swaying tree's mesh -> its submeshes' kinds, for the wind
             _firstMats.Clear();
             _tracedSolid.Clear();
             int glassParts = 0;
-            // (0.24.117) a submesh's material for the ray tracing: the solid one, or the glass (see-through: only with the atlas -
+            // a submesh's material for the ray tracing: the solid one, or the glass (see-through: only with the atlas -
             // without a tile the kernel could not tell it from a leaf)
             Material Part(Material[] src, Material[] glass, int k)
             {
@@ -738,6 +839,7 @@ namespace TraceSix.Source
             void Place(Mesh mesh, Matrix4x4 l2w, Material[] src, Material[] glass, bool fixture, Transform door, MeshRenderer rend, bool glow)
             {
                 if (door != null) _doors.Add(new DoorPart { index = instMesh.Count, t = door, sent = l2w });
+                else GiRtTrees.Consider(instMesh.Count, rend, mesh, l2w);
                 if (!index.TryGetValue(mesh, out int i))
                 {
                     i = meshes.Count;
@@ -761,11 +863,13 @@ namespace TraceSix.Source
                     _firstMats[mesh.GetInstanceID()] = took.ToString();
                     _tracedSolid[mesh.GetInstanceID()] = solid[i];
                 }
+                if (rend != null && !windKinds.ContainsKey(i) && GiRtTrees.IsTree(rend)) windKinds[i] = GiRtTrees.Kinds(src, mesh.subMeshCount);
                 bool[] s = solid[i];
+                bool hasGlass = false;
                 for (int k = 0; k < s.Length; k++)
                 {
                     bool isGlass = (src == null || k >= src.Length || src[k] == null) && Part(src, glass, k) != null && tileOf[i][k] >= 0;
-                    if (isGlass) { if (!s[k]) glassParts++; s[k] = true; continue; }
+                    if (isGlass) { if (!s[k]) glassParts++; s[k] = true; hasGlass = true; continue; }
                     if (src != null && (k >= src.Length || src[k] == null)) continue;
                     // Painted decals (roads, sidewalks) are left out: a sheet laid a little above the ground, while
                     // the depth the game leaves there is at or below the ground (POMSix's road stamp sinks the edges,
@@ -796,12 +900,16 @@ namespace TraceSix.Source
                 }
                 instVar.Add(v);
                 instMesh.Add(i);
-                instFlags.Add((fixture ? 1 : 0) | (rend != null && GiSunWorld.KeepsGameShadow(rend, src) ? 2 : 0));
+                bool hasCut = false;
+                for (int k = 0; k < s.Length; k++) hasCut |= s[k] && cut[i][k];
+                // 8 = holds see-through glass: its own instance mask bit (0x10), so the sun's look for glass (GlassThrough) visits no leaf
+                instFlags.Add((fixture ? 1 : 0) | (hasCut ? 4 : 0) | (hasGlass ? 8 : 0));
                 if (fixture) fixtures++;
                 for (int r = 0; r < 3; r++)
                     for (int c = 0; c < 4; c++) instMat.Add(l2w[r, c]);
             }
             VoxelScene.EachNear(Place);
+            GlassParts = glassParts;
             if (glassParts > 0) Plugin.LogDetail("[TraceSix] Ray tracing: " + glassParts + " glass parts of meshes are in the scene as see-through, tinting the sun's light.");
             double listMs = sw.Elapsed.TotalMilliseconds;
             sw.Restart();
@@ -826,7 +934,9 @@ namespace TraceSix.Source
             yield return null;
 
             var descs = new MeshDesc[meshes.Count];
-            var listedK = new List<int>[meshes.Count];   // (0.24.102) each mesh's submeshes in the order they are listed, for the variants
+            var windDesc = new List<int>();
+            var windKindList = new List<int>();
+            var listedK = new List<int>[meshes.Count];   // each mesh's submeshes in the order they are listed, for the variants
             var subs = new List<int>();
             int noPos = 0, oddFormat = 0, notTriangles = 0, cutouts = 0, frames = 1;
             var slice = System.Diagnostics.Stopwatch.StartNew();
@@ -837,7 +947,7 @@ namespace TraceSix.Source
                     yield return null;
                     frames++;
                     slice.Restart();
-                    if (_raid != raid) { _building = false; yield break; }
+                    if (_raid != raid || _gen != gen) { _building = false; yield break; }
                 }
                 Mesh m = meshes[i];
                 if (m == null) continue;
@@ -854,7 +964,7 @@ namespace TraceSix.Source
                     posFormat = pf,
                     vertexCount = m.vertexCount,
                     index32 = m.indexFormat == IndexFormat.UInt32 ? 1 : 0,
-                    firstSub = subs.Count / 5,   // (5 ints a submesh since 0.24.89: + its material tile)
+                    firstSub = subs.Count / 5,   // (5 ints a submesh, the last its material tile)
                 };
                 bool[] s = solid[i];
                 bool terrain = _terrain.Contains(m);
@@ -904,6 +1014,7 @@ namespace TraceSix.Source
                     }
                 }
                 descs[i] = d;
+                if (windKinds.TryGetValue(i, out int[] kindOf)) GiRtTrees.Describe(i, m, stream, kindOf, listedK[i], windDesc, windKindList);
             }
             double ptrMs = sw.Elapsed.TotalMilliseconds;
             // the materials' atlas (drawn here over a few frames; the native side copies it at the build)
@@ -915,7 +1026,7 @@ namespace TraceSix.Source
                 IEnumerator e = BuildAtlas(tileMats, tileSize, (n, c, data) => { tileCount = n; tileCols = c; tileData = data; });
                 while (e.MoveNext()) yield return e.Current;   // (run inside this coroutine, frame by frame)
             }
-            if (_raid != raid) { ReleaseAtlas(); _building = false; yield break; }
+            if (_raid != raid || _gen != gen) { ReleaseAtlas(); _building = false; yield break; }
             double atlasMs = sw.Elapsed.TotalMilliseconds;
             if (tileCount < tileMats.Count)   // (past what the atlas holds: the voxels' colour)
                 for (int q = 4; q < subs.Count; q += 5) if (subs[q] >= tileCount) subs[q] = -1;
@@ -925,7 +1036,7 @@ namespace TraceSix.Source
                 tileSize, tileCols, tileData ?? new float[TileFloats], tileCount);
             if (tileCount > 0)
                 Plugin.LogDetail("[TraceSix] Ray tracing: " + tileCount + " tiles drawn into the atlas (" + tileIndex.Count + " materials, " + painted + " of them painted: three layers each; " + tinted + " painted through a tint mask; "
-                    + glowTiles + " glowing: a glow tile each; "
+                    + clothCuts + " cut by the cloth shader's own test; " + glowTiles + " glowing: a glow tile each; "
                     + tileSize + " px a tile, " + _atlas.width + "x" + _atlas.height
                     + ", " + atlasMs.ToString("F0") + " ms over frames)" + (tileCount < tileMats.Count ? "; " + (tileMats.Count - tileCount) + " more did not fit (the voxels' colour for those)" : "") + ".");
             // the variants' tiles, one per listed submesh of their mesh (past what the atlas holds: none)
@@ -941,6 +1052,14 @@ namespace TraceSix.Source
             if (varMesh.Count > 0)
                 Plugin.LogDetail("[TraceSix] Ray tracing: " + varCopies + " placed copies have other materials than their mesh's first copy (" + varMesh.Count
                     + " material variants: their own colours, the mesh's geometry).");
+            RtSetWindMeshes(windDesc.ToArray(), windDesc.Count, windKindList.ToArray(), windKindList.Count);
+            if (windDesc.Count > 0)
+            {
+                int leaves = 0, fronds = 0;
+                foreach (int k in windKindList) { if (k == 2) leaves++; else if (k == 1) fronds++; }
+                Plugin.LogDetail("[TraceSix] Ray tracing: " + windDesc.Count / 17 + " swaying trees' meshes go over for the wind (" + windKindList.Count
+                    + " submeshes: " + leaves + " leaves, " + fronds + " fronds, the rest branches).");
+            }
             RtSetScene(descs, descs.Length, subs.ToArray(), subs.Count / 5, instMesh.ToArray(), instMat.ToArray(), instFlags.ToArray(), instMesh.Count);
             GL.IssuePluginEvent(_func, 1);
             Plugin.LogDetail("[TraceSix] Ray tracing: " + meshes.Count + " meshes (" + _terrain.Count + " of them terrain, " + (terrainTris / 1e6f).ToString("F2") + " million triangles), "
@@ -961,15 +1080,32 @@ namespace TraceSix.Source
     // puts it over the picture (RTVIEW) where this mod's other debug views go.
     internal class GiRtCamera : MonoBehaviour
     {
+        // "Ray-Traced Light In Scopes": this one sits on the scope's camera (GiRaid). Only the light rays (the scope's sun and
+        // lamp shadow rays are GiRtScope's): no AO rays, reflections, fog map, debug views or characters of its own; its own trace set
+        // on the D3D12 side (events 72 / 76 + slot); what the main picture owns (GiRt.Applying, the lamp list's order) left alone.
+        public bool Scope;
+        // the frames the voxel light counts as for a pixel with no history - every pixel each time the scope is raised (RTTEMPORAL's
+        // "Voxel Light For New Pixels", at least this in the scope; live). 0 = the setting's alone.
+        public static float ScopeVoxNew = 8f;
+        private bool _scopeBroken;
+        private int _scopeLastFrame = -10;
+        // The scope's drawn frames: ScopeSix skips some, and the turns its rays take (half-rate checkerboard, traced spot) must
+        // advance on every frame it draws, not on the game's frame number.
+        private int _scopeDrawn;
+        private int RaysFrame => Scope ? _scopeDrawn : Time.frameCount;
+        private readonly IntPtr[] _pOutScope = new IntPtr[6];   // (the light set's outputs: _pOut's five, then the hit colours)
         private Camera _cam;
         private CommandBuffer _cbTrace, _cbLate, _cbRays;
+        private CommandBuffer _cbGlassOff;   // after the transparents: the game glass's rays unread by other cameras
+        private const CameraEvent GlassOffEvt = CameraEvent.AfterForwardAlpha;
+        private readonly CommandBuffer[] _cbBoth = new CommandBuffer[2], _cbOne = new CommandBuffer[1];   // (the frame's globals go to these)
         private Material _mat;
         private int _passRays = -1, _passShade = -1, _passTemporal = -1, _passBlur = -1, _passView = -1, _passApply = -1, _passOpen = -1;
         private int _passAoRays = -1, _passAoTemporal = -1, _passAoBlur = -1, _passReflShade = -1;
         private int _passSunRays = -1, _passSunTemporal = -1, _passSunApply = -1;
         private bool _traceOn, _said;
         private RenderTexture _rayO, _rayD, _rayV, _hit, _bounce, _pick, _pick2, _cell, _raw, _hitD, _blur, _final, _pre;
-        // (0.24.105) "Variance-Guided Denoising" (NVIDIA ReLAX's structure): the temporal pass's light before the clamp, the fast
+        // "Variance-Guided Denoising" (NVIDIA ReLAX's structure): the temporal pass's light before the clamp, the fast
         // history and the moments (this frame's and the last), the variance (RTATROUS's ping-pong)
         private RenderTexture _tmpLight;
         private RenderTexture[] _fast, _mom;
@@ -977,49 +1113,69 @@ namespace TraceSix.Source
         private int _passClamp = -1, _passAtrous = -1;
         // "Reuse Ray Samples" (ReSTIR GI): this frame's and the last frame's kept samples (RTSHADE)
         private RenderTexture[] _resA, _resB, _resC;
-        // (0.24.104) "Spread Ray Samples": each traced pixel's lasting spread sample (point + W, light + M; its facing in _resC.zw)
+        // "Spread Ray Samples": each traced pixel's lasting spread sample (point + W, light + M; its facing in _resC.zw)
         private RenderTexture[] _resD, _resE;
         // How far a neighbour a pixel may take a sample from can be, in traced pixels. (How many frames' worth a kept
         // sample may stand for: the setting Reuse History.)
         public static float ReuseRadius = 8f;
-        // (0.24.86) "Ambient Occlusion" = RayTraced, per picture pixel: the AO rays' starts and normals (RTAORAYS), the
+        // "Shadow Rays" Full's sun filter (live): the blur's radius / the penumbra's half-width; the most pixels it reaches;
+        // how far round a pixel blocked rays are looked for (pixels: a wider penumbra may be missed from its lit side); frames held
+        // (more = smoother soft edges, a softer moving one); how far the held frames may stray from the blur (in its own spread)
+        public static float SunPenumbraScale = 1f, SunPenumbraMaxBlur = 32f, SunBlockerSearch = 12f, SunHeldFrames = 8f, SunHeldClamp = 2f;
+        // how many frames running a solid sun shadow must be gone from a surface before it goes (live; scopes too; 0 = at
+        // once): the rays now and then say lit for a frame on a whole object in the shade
+        public static float SunHoldFrames = 3f;
+        // the lamps' shadow: the most frames the two exact lamps' share is held over (live; more = smoother lamp penumbras,
+        // a little lag at a moving one's soft edge); 0 = 4 with Shadow Rays Full, 6 Quarter
+        public static float LampHeldFrames = 0f;
+        // "Ambient Occlusion" = RayTraced, per picture pixel: the AO rays' starts and normals (RTAORAYS), the
         // D3D12 side's AO, this frame's and the last frame's accumulated AO, the blurred AO. Made only while in use.
         private RenderTexture _aoO, _aoN, _aoRaw, _aoFinal;
         private readonly RenderTexture[] _aoHist = new RenderTexture[2];
         private IntPtr _pAoO, _pAoN, _pAoRaw;
         private bool _hadAo;
-        // (0.24.87) ReflectSix's off-screen reflection rays (its textures, made by its RTRAYS pass at AfterReflections), their
+        // ReflectSix's off-screen reflection rays (its textures, made by its RTRAYS pass at AfterReflections), their
         // ends from the D3D12 side, and what each shows (RTREFLSHADE) - published for ReflectSix as _GiRtRefl.
         private RenderTexture _reflSrcO, _reflSrcD, _reflHit, _reflPick, _reflCell, _reflOut, _reflAlb;
         private IntPtr _pReflO, _pReflD, _pReflHit, _pReflPick, _pReflCell, _pReflAlb;
-        // (0.24.89) each light ray's hit colour from its material (the D3D12 side's; RTSHADE)
+        // with the game glass's mirror rays (GiRtGameGlassRefl): the rays handed over are ours - ReflectSix's copied into
+        // rows 0 .. _reflTop, the glass's under them - one CSRefl dispatch for both. ReflectSix's rows are kept _reflKeep frames
+        // after its rays stop coming (no reallocation, no new share on the D3D12 side, for a frame it skips).
+        private RenderTexture _reflRowsO, _reflRowsD;
+        private IntPtr _pReflRowsO, _pReflRowsD;
+        private int _reflTop, _reflTopW, _reflNoSsr;
+        private const int ReflKeep = 30;
+        // each light ray's hit colour from its material (the D3D12 side's; RTSHADE)
         private RenderTexture _alb;
         private IntPtr _pAlb;
-        // (0.24.89) "Ray-Traced Sun Shadows": the sun rays (RTSUNRAYS, one per 2 x 2) and the D3D12 side's shadow for them, the
+        // "Ray-Traced Sun Shadows": the sun rays (RTSUNRAYS, one per 2 x 2) and the D3D12 side's shadow for them, the
         // accumulated shadow per picture pixel (this frame's and the last); the sun light's two command buffers - collect +
         // accumulate before its shadow mask, the shadow into the mask after - on the light only through this camera's culling
         // (OnPreCull to OnPreRender: Unity takes a light's buffers when it culls). _sunFrame: OnPreCull put them on this frame;
         // _sunP: this frame's half of the 2 x 2 and whether the history starts over; _sunCur: the history's ping-pong.
         private RenderTexture _sunO, _sunRaw;
+        private RenderTexture _sunTint;   // (CSSun's GlassThrough: rgb = what glass lets through toward the sun, 1 = clear)
         private readonly RenderTexture[] _sunHist = new RenderTexture[2];
-        private IntPtr _pSunO, _pSunRaw;
+        private IntPtr _pSunO, _pSunRaw, _pSunTint;
+        private bool _tintFrame;   // (decided in OnPreCull with the sun's buffers: the glass's colour traced this frame)
         private CommandBuffer _cbSunBefore, _cbSunAfter;
         private Light _sunLight;
         private bool _hadSun, _saidSun, _sunFrame;
         private Vector4 _sunP;
+        private bool _shadowFull;   // "Shadow Rays" Full this frame (OnPreCull)
         private int _sunCur;
-        private bool _wasAlbView;   // (0.24.92) the albedo view last frame: the light's history starts over on either side of it
-        // (0.24.115) "Ray-Traced Direct Lamp Shadows": the picture's lamp shadow rays (RTLAMPRAYS: one per 2 x 2, the sun rays'
+        private bool _wasAlbView;   // the albedo view last frame: the light's history starts over on either side of it
+        // "Ray-Traced Direct Lamp Shadows": the picture's lamp shadow rays (RTLAMPRAYS: one per 2 x 2, the sun rays'
         // pixel of it; their ends come back in the sun's output, yzw) and per picture pixel the share of the lamps' light that
         // gets through (RTLAMPTEMPORAL; this frame's and the last) - which TraceSix's copy of the game's light pass lays into the
         // lamps' light a frame later. Decided in OnPreCull with the sun's (_lampFrame).
         private RenderTexture _lampO;
         private readonly RenderTexture[] _lampHist = new RenderTexture[2];
-        // (0.24.151) "Denoise Ray-Traced Shadows": the lamps' share's second moment (RTLAMPTEMPORAL's second target; this frame's
+        // "Denoise Ray-Traced Shadows": the lamps' share's second moment (RTLAMPTEMPORAL's second target; this frame's
         // and the last), and RTSHADOWDN's two targets for the sun's and the lamps' (its three passes ping-pong, the last into [0])
         private readonly RenderTexture[] _lampM2 = new RenderTexture[2], _sunDn = new RenderTexture[2], _lampDn = new RenderTexture[2];
         private int _passShadowDn = -1;
-        // (0.24.154) "Reuse Lamp Choices" (ReSTIR DI): per traced pixel the reservoir made this frame (RTLAMPRIS) and the kept ones
+        // "Reuse Lamp Choices" (ReSTIR DI): per traced pixel the reservoir made this frame (RTLAMPRIS) and the kept ones
         // after their shadow ray (RTLAMPRESFIN, ping-pong; _lampResIdx = the one the next RTLAMPRIS reads), RTLAMPRIS's (lamp 1,
         // lamp 2, rho, kappa), and the traced 2 x 2 pixel of the frame the kept ones were made in
         private RenderTexture _lampResCur, _lampInfo;
@@ -1029,20 +1185,25 @@ namespace TraceSix.Source
         private Vector2 _lampResP;
         private IntPtr _pLampO;
         private int _passLampRays = -1, _passLampTemporal = -1, _lampCur;
-        // (0.24.156) the lamps' share made before the lighting this frame (OnPreRender); ReSTIR DI's kept-reservoir index, the
+        // the lamps' share made before the lighting this frame (OnPreRender); ReSTIR DI's kept-reservoir index, the
         // frame's sun pixel and whether it ran - taken over only after this frame's rays pass has read last frame's (ApplyLampState)
         private bool _lampEarly, _pendHadRes;
         private int _pendResIdx = -1;
         private Vector2 _pendResP;
-        private bool _lampFrame, _hadLamp, _saidLamp;
+        private bool _lampFrame, _hadLamp, _saidLamp, _lampIdle, _saidIdle;
+        // No lit lamp in use reaching into the view: the lamps' rays, their share and the early hand-over (the game's lighting
+        // waiting for the rays) skipped that frame. LampViewMargin (m) widens each lamp's reach for the test.
+        public static bool SkipLampsOutOfView = true;
+        public static float LampViewMargin = 2f;
+        private static readonly Plane[] _viewPlanes = new Plane[6];
         // EFT's distant-shadow mask (DistantShadow._shadowMaskFull, when it precomputes one): the rays' shadow goes in there too
         private DistantShadow _ds;
         private float _dsNextFind;
         // this frame's and the last frame's: the surface points and facings, and the accumulated light
         private RenderTexture[] _geoP, _geoN, _accum;
-        private RenderTexture[] _stab;   // (1.0.0) "Stabilize Output": the stabilized light, this frame's and the last
-        // (0.24.146) VR: each eye traced on its own (his call after trace-once - 0.24.142 - and the second eye tracing only its gaps -
-        // 0.24.145 - both left seams where the eyes saw different things). What carries over from frame to frame is kept per eye
+        private RenderTexture[] _stab;   // "Stabilize Output": the stabilized light, this frame's and the last
+        // VR: each eye traced on its own (tracing once for both, or only the second eye's gaps, leaves seams where the eyes see
+        // different things). What carries over from frame to frame is kept per eye
         // (the arrays above are the current eye's - UseEye at the start of each eye's OnPreRender); the rays, their ends and the
         // denoiser's scratch both eyes use in turn (each eye's trace is collected before the other eye starts; the D3D12 side's
         // shared copies stay the same ones).
@@ -1051,32 +1212,69 @@ namespace TraceSix.Source
             public readonly RenderTexture[] geoP = new RenderTexture[2], geoN = new RenderTexture[2], accum = new RenderTexture[2],
                 fast = new RenderTexture[2], mom = new RenderTexture[2], resA = new RenderTexture[2], resB = new RenderTexture[2],
                 resC = new RenderTexture[2], resD = new RenderTexture[2], resE = new RenderTexture[2],
-                stab = new RenderTexture[2];   // (1.0.0) "Stabilize Output"
+                stab = new RenderTexture[2];   // "Stabilize Output"
             public int cur;
-            public bool hasPrev, wasDenoised, wasAlbView, wasStab;
+            public bool hasPrev, wasDenoised, wasAlbView, wasStab, lightRan;
             public Matrix4x4 prevW2V;
             public Vector4 prevUV;
-            // (0.24.157) "Stereo Blend In VR": this eye's denoised light as its last render left it, with that render's surface
+            // "Stereo Blend In VR": this eye's denoised light as its last render left it, with that render's surface
             // points and facings (its geoP / geoN of then - kept until its next render writes the other of the pair) and camera
             public RenderTexture light, lightGeoP, lightGeoN;
             public Matrix4x4 lightW2V;
             public Vector4 lightUV;
             public int lightFrame = -10;
             public RenderTexture[][] All => new[] { geoP, geoN, accum, fast, mom, resA, resB, resC, resD, resE, stab };
+            // "Steady Edges" (RTFULLHIST): the light at the picture's size and each pixel's depth, this frame's and the last (made
+            // apart from the grid's: only while the setting is on); fullWas = this eye's last render wrote them
+            public readonly RenderTexture[] full = new RenderTexture[2], fullD = new RenderTexture[2];
+            public bool fullWas;
+            // "Guided Light Rays": where the light comes from, per tile of the grid (RTGUIDEKEEP / ADD; only while the setting is on)
+            public readonly RenderTexture[] guide = new RenderTexture[2];
+            // ("Move Traced Pixels") where in its block each traced pixel sits: this render, the one before, and the stereo
+            // blend's last render of this eye
+            public Vector2Int spot, prevSpot, lightSpot;
         }
         private readonly EyeHist[] _eyes = { new EyeHist(), new EyeHist() };
-        // (0.24.157) the stereo blend: its pass and its output (one: the eyes render one after the other)
+        // the stereo blend: its pass and its output (one: the eyes render one after the other)
         private int _passStereo = -1;
-        private int _passPre = -1;   // (1.0.0) RTPREBLUR, "Pre-Blur" (not in the bundle: none)
-        // (1.0.0) RTSTABILIZE, "Stabilize Output" (not in the bundle: none); its most frames, its box (in spreads of the unblurred
+        private int _passPre = -1;   // RTPREBLUR, "Pre-Blur" (not in the bundle: none)
+        // RTSTABILIZE, "Stabilize Output" (not in the bundle: none); its most frames, its box (in spreads of the unblurred
         // history over the 5 x 5) and the box's floor (a share of the light)
         private int _passStab = -1;
         private const float StabFrames = 16f, StabBox = 2f, StabFloor = 0.02f;
+        // "Steady Edges" (RTFULLHIST, not in an older bundle: none) and the most frames a picture pixel keeps
+        private int _passFull = -1;
+        private const float FullFrames = 16f;
+        private static readonly int IdFullP = Shader.PropertyToID("_GiRtFullP"), IdFull = Shader.PropertyToID("_GiRtFull"),
+            IdFullHist = Shader.PropertyToID("_GiRtFullHist"), IdFullHistD = Shader.PropertyToID("_GiRtFullHistD");
+        // "Guided Light Rays": its two passes; a tile's side in traced pixels, its directions' side too (the shader's GUIDE_TILE)
+        private int _passGuideKeep = -1, _passGuideAdd = -1;
+        private const int GuideTile = 16;
+        private static readonly bool GuideOk = SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.RGFloat)
+            && SystemInfo.SupportsBlendingOnRenderTextureFormat(RenderTextureFormat.RGFloat);
+        private static readonly int IdGuideMap = Shader.PropertyToID("_GiRtGuideMap"), IdGuideRays = Shader.PropertyToID("_GiRtGuideRays");
+        // ("Move Traced Pixels") the traced pixels' spot in their blocks: _GiRtJit this frame (xy) and last (zw), _GiRtJitOther the
+        // other eye's at its last stereo blend (xy) and z = moving
+        private static readonly int IdJit = Shader.PropertyToID("_GiRtJit"), IdJitOther = Shader.PropertyToID("_GiRtJitOther");
+        // the order a traced pixel visits the spots of its block in, per Pixel Step (each spot's turn, row by row: ordered dither,
+        // each next spot far from the ones before)
+        private static readonly int[][] SpotTurns = { new[] { 0 }, new[] { 0, 2, 3, 1 }, new[] { 0, 7, 3, 6, 5, 2, 4, 1, 8 },
+            new[] { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 } };
+
+        // ("Move Traced Pixels") this frame's spot. Half-rate tracing takes the grid's pixels by checkerboard on the frame's
+        // parity: the spot moves on every second frame then, so each grid pixel is traced on every spot.
+        private static Vector2Int TracedSpot(int step, bool half, int frame)
+        {
+            if (step <= 1) return Vector2Int.zero;
+            int turn = (half ? frame >> 1 : frame) % (step * step);
+            int at = System.Array.IndexOf(SpotTurns[step - 1], turn);
+            return new Vector2Int(at % step, at / step);
+        }
         private static readonly int IdStabRef = Shader.PropertyToID("_GiRtStabRef"), IdStabHist = Shader.PropertyToID("_GiRtStabHist"),
             IdStab = Shader.PropertyToID("_GiRtStab");
-        // (1.0.0) "Voxel Light For New Pixels" (RTTEMPORAL): how many frames the voxel light counts as for a pixel with no history
+        // "Voxel Light For New Pixels" (RTTEMPORAL): how many frames the voxel light counts as for a pixel with no history
         private static readonly int IdVoxNew = Shader.PropertyToID("_GiRtVoxNew");
-        // (1.0.0) "Instant Light Switches": the lights that just switched (GiLamps) and how the light round them is let go of - the
+        // "Instant Light Switches": the lights that just switched (GiLamps) and how the light round them is let go of - the
         // change in a pixel's light (a share of the brighter) that starts its history over, the frames it keeps then, the most a
         // kept ray sample stands for there
         private static readonly int IdSwitch = Shader.PropertyToID("_GiRtSwitch"), IdSwitchP = Shader.PropertyToID("_GiRtSwitchP");
@@ -1093,12 +1291,14 @@ namespace TraceSix.Source
         private readonly IntPtr[] _pOut = new IntPtr[5];   // the hit, the second bounce, the two lamp picks, the cell read (the native side's outputs)
         private readonly float[] _lamps = new float[GiLamps.Max * 16];
         private int _w, _h, _step, _rays, _cur;
+        private bool _lightSized;                // the light rays' buffers are at Pixel Step's size (else TokenGrid)
+        private const int TokenGrid = 8;
         private readonly float[] _c = new float[32];   // (the native side reads 32: kConst)
         // the last frame's camera (the denoiser finds where each surface point was on its picture)
-        private bool _hasPrev, _wasDenoised, _wasStab;
+        private bool _hasPrev, _wasDenoised, _wasStab, _lightRan;
         private Matrix4x4 _prevW2V;
         private Vector4 _prevUV;
-        // (0.24.142) VR (SPT-VR, MultiPass: each eye a render of its own, OnPreRender before each - as the VR mod's AO and jitter
+        // VR (SPT-VR, MultiPass: each eye a render of its own, OnPreRender before each - as the VR mod's AO and jitter
         // use it): each eye traced, shaded and denoised as the flat screen is, with its own view, projection and position
         private bool _ambientZeroed, _saidVr, _saidVrOff;
         private const CameraEvent TraceEvt = CameraEvent.AfterLighting, LateEvt = CameraEvent.BeforeImageEffectsOpaque;   // (the view: see GiDebugView)
@@ -1124,13 +1324,14 @@ namespace TraceSix.Source
             IdRtFrame = Shader.PropertyToID("_GiRtFrame"), IdSsrRayO = Shader.PropertyToID("_SsrRtRayO"), IdSsrRayD = Shader.PropertyToID("_SsrRtRayD"),
             IdSsrRayFrame = Shader.PropertyToID("_SsrRtRayFrame"), IdReflO = Shader.PropertyToID("_GiRtReflO"), IdReflD = Shader.PropertyToID("_GiRtReflD"),
             IdReflHit = Shader.PropertyToID("_GiRtReflHit"), IdReflPick = Shader.PropertyToID("_GiRtReflPick"), IdReflCell = Shader.PropertyToID("_GiRtReflCell"),
-            IdRefl = Shader.PropertyToID("_GiRtRefl"), IdReflFrame = Shader.PropertyToID("_GiRtReflFrame"),
+            IdRefl = Shader.PropertyToID("_GiRtRefl"), IdReflFrame = Shader.PropertyToID("_GiRtReflFrame"), IdReflBlend = Shader.PropertyToID("_GiRtReflBlend"),
+            IdGlassOn = Shader.PropertyToID("_GiRtGlassOn"), IdSunTint = Shader.PropertyToID("_GiSunTint"), IdSunTintP = Shader.PropertyToID("_GiSunTintP"), IdSunTintQ = Shader.PropertyToID("_GiSunTintQ"),
             IdAlb = Shader.PropertyToID("_GiRtAlb"), IdReflAlb = Shader.PropertyToID("_GiRtReflAlb"), IdSunRaw = Shader.PropertyToID("_GiRtSunRaw"),
             IdSunHist = Shader.PropertyToID("_GiRtSunHist"), IdSunTex = Shader.PropertyToID("_GiRtSunTex"), IdSunP = Shader.PropertyToID("_GiRtSunP"),
-            IdSunGrid = Shader.PropertyToID("_GiRtSunGrid"), IdGiSunDir = Shader.PropertyToID("_GiSunDir"), IdDebug = Shader.PropertyToID("_GiRtDebug"),
+            IdSunGrid = Shader.PropertyToID("_GiRtSunGrid"), IdSunPen = Shader.PropertyToID("_GiRtSunPen"), IdSunPenB = Shader.PropertyToID("_GiRtSunPenB"), IdSunHold = Shader.PropertyToID("_GiRtSunHold"), IdSunStart = Shader.PropertyToID("_GiRtSunStart"), IdGiSunDir = Shader.PropertyToID("_GiSunDir"), IdDebug = Shader.PropertyToID("_GiRtDebug"),
             IdLampHist = Shader.PropertyToID("_GiRtLampHist"), IdLampP = Shader.PropertyToID("_GiRtLampP"), IdLampVis = Shader.PropertyToID("_GiLampVis"),
             IdLampVisW2V = Shader.PropertyToID("_GiLampVisW2V"), IdLampVisUV = Shader.PropertyToID("_GiLampVisUV"), IdLampVisSize = Shader.PropertyToID("_GiLampVisSize"),
-            IdSunSkipAway = Shader.PropertyToID("_GiRtSunSkipAway"),
+            IdSunSkipAway = Shader.PropertyToID("_GiRtSunSkipAway"), IdClothRtSun = Shader.PropertyToID("_GiClothRtSun"),
             IdShDn = Shader.PropertyToID("_GiRtShDn"), IdLampM2Hist = Shader.PropertyToID("_GiRtLampM2Hist"), IdDnSrc = Shader.PropertyToID("_GiDnSrc"),
             IdDnM2 = Shader.PropertyToID("_GiDnM2"), IdDnP = Shader.PropertyToID("_GiDnP"), IdLampTop3 = Shader.PropertyToID("_GiRtLampTop3"),
             IdLampTotal = Shader.PropertyToID("_GiRtLampTotal"), IdLampRemap = Shader.PropertyToID("_GiLampRemap"), IdLampResP = Shader.PropertyToID("_GiRtLampResP"),
@@ -1144,7 +1345,7 @@ namespace TraceSix.Source
 
         private void OnDisable() => Detach();
 
-        // (0.24.145) the eye whose render comes next: its histories and last camera into the fields (0 = the left eye - and the
+        // the eye whose render comes next: its histories and last camera into the fields (0 = the left eye - and the
         // flat screen's - 1 the right)
         private void UseEye(int e)
         {
@@ -1152,7 +1353,7 @@ namespace TraceSix.Source
             EyeHist h = _eyes[e];
             _geoP = h.geoP; _geoN = h.geoN; _accum = h.accum; _fast = h.fast; _mom = h.mom; _stab = h.stab;
             _resA = h.resA; _resB = h.resB; _resC = h.resC; _resD = h.resD; _resE = h.resE;
-            _cur = h.cur; _hasPrev = h.hasPrev; _wasDenoised = h.wasDenoised; _wasAlbView = h.wasAlbView; _wasStab = h.wasStab;
+            _cur = h.cur; _hasPrev = h.hasPrev; _wasDenoised = h.wasDenoised; _wasAlbView = h.wasAlbView; _wasStab = h.wasStab; _lightRan = h.lightRan;
             _prevW2V = h.prevW2V; _prevUV = h.prevUV;
         }
 
@@ -1160,7 +1361,7 @@ namespace TraceSix.Source
         private void KeepEye()
         {
             EyeHist h = _eyes[_eye];
-            h.cur = _cur; h.hasPrev = _hasPrev; h.wasDenoised = _wasDenoised; h.wasAlbView = _wasAlbView; h.wasStab = _wasStab;
+            h.cur = _cur; h.hasPrev = _hasPrev; h.wasDenoised = _wasDenoised; h.wasAlbView = _wasAlbView; h.wasStab = _wasStab; h.lightRan = _lightRan;
             h.prevW2V = _prevW2V; h.prevUV = _prevUV;
         }
 
@@ -1183,8 +1384,13 @@ namespace TraceSix.Source
         private void OnPostRender()
         {
             DetachSun();
-            // (0.24.142) VR: GiCamera does not run there - the game's ambient was taken out for this eye's render here
-            if (_ambientZeroed) GameAmbient.Restore();
+            if (!Scope) GiSunFlicker.Read(_cam);
+            // VR: GiCamera does not run there - the game's ambient was taken out for this eye's render here
+            if (_ambientZeroed)
+            {
+                GameAmbient.Restore();
+                GiObjectLight.End();
+            }
             _ambientZeroed = false;
         }
 
@@ -1206,11 +1412,12 @@ namespace TraceSix.Source
                 _cam.RemoveCommandBuffer(TraceEvt, _cbTrace);
                 _cam.RemoveCommandBuffer(LateEvt, _cbLate);
                 _cam.RemoveCommandBuffer(RaysEvt, _cbRays);
+                if (_cbGlassOff != null) _cam.RemoveCommandBuffer(GlassOffEvt, _cbGlassOff);
             }
             _traceOn = false;
             _hasPrev = false;
             foreach (EyeHist e in _eyes) e.hasPrev = false;
-            GiRt.Applying = false;   // frames were missed: what the history holds is no longer last frame's
+            if (!Scope) GiRt.Applying = GiRt.Tracing = false;   // frames were missed: what the history holds is no longer last frame's
         }
 
         private void FreeTargets()
@@ -1226,6 +1433,7 @@ namespace TraceSix.Source
                         if (pair[i] != null) { pair[i].Release(); Destroy(pair[i]); }
                         pair[i] = null;
                     }
+            foreach (EyeHist e in _eyes) { FreeFull(e); FreeGuide(e); }
             foreach (EyeHist e in _eyes)
             {
                 if (e.light != null) { e.light.Release(); Destroy(e.light); }
@@ -1243,6 +1451,7 @@ namespace TraceSix.Source
             _pAlb = IntPtr.Zero;
             _pRayO = _pRayD = _pRayV = IntPtr.Zero;
             for (int i = 0; i < _pOut.Length; i++) _pOut[i] = IntPtr.Zero;
+            for (int i = 0; i < _pOutScope.Length; i++) _pOutScope[i] = IntPtr.Zero;
         }
 
         private void FreeAo()
@@ -1261,6 +1470,17 @@ namespace TraceSix.Source
             _reflHit = _reflPick = _reflCell = _reflOut = _reflAlb = null;
             _reflSrcO = _reflSrcD = null;     // (ReflectSix's: not ours to free)
             _pReflO = _pReflD = _pReflHit = _pReflPick = _pReflCell = _pReflAlb = IntPtr.Zero;
+            FreeReflRows();
+        }
+
+        private void FreeReflRows()
+        {
+            foreach (RenderTexture rt in new[] { _reflRowsO, _reflRowsD })
+                if (rt != null) { rt.Release(); Destroy(rt); }
+            _reflRowsO = _reflRowsD = null;
+            _pReflRowsO = _pReflRowsD = IntPtr.Zero;
+            _reflTop = _reflTopW = 0;
+            _reflSrcO = _reflSrcD = null;     // (the pointers handed over were ours: ReflectSix's are fetched again)
         }
 
         private void FreeLamp()
@@ -1275,15 +1495,15 @@ namespace TraceSix.Source
             _hadLamp = false;
         }
 
-        // (0.24.115) the lamps' shadow rays, one per 2 x 2 of the picture (half floats: the only kind the D3D12 side can share), and
+        // the lamps' shadow rays, one per 2 x 2 of the picture (half floats: the only kind the D3D12 side can share), and
         // the per-pixel share of their light that gets through
         private bool EnsureLamp(int w, int h)
         {
-            int sw = (w + 1) / 2, sh = (h + 1) / 2;
+            int sw = _shadowFull ? w : (w + 1) / 2, sh = _shadowFull ? h : (h + 1) / 2;
             if (Created(_lampO) && Created(_lampHist[0]) && Created(_lampHist[1]) && Created(_lampM2[0]) && Created(_lampM2[1])
                 && _lampO.width == sw * 2 && _lampO.height == sh && _lampHist[0].width == w && _lampHist[0].height == h) return true;
             FreeLamp();
-            // (0.24.154) twice as wide: the left half the ray starts (RTLAMPRAYS), the right half the lamps RTLAMPSEL chose for them
+            // twice as wide: the left half the ray starts (RTLAMPRAYS), the right half the lamps RTLAMPSEL chose for them
             // (Reuse Lamp Choices) - one texture to the D3D12 side as before, no new hand-over
             _lampO = Target("TraceSixRT Lamp Ray Starts", sw * 2, sh, RenderTextureFormat.ARGBHalf);
             for (int i = 0; i < 2; i++) _lampHist[i] = Target("TraceSixRT Lamp Shadow " + i, w, h, RenderTextureFormat.ARGBHalf);
@@ -1292,24 +1512,30 @@ namespace TraceSix.Source
             return true;
         }
 
-        // (0.24.115) "Ray-Traced Direct Lamp Shadows": the bundle's two passes, and TraceSix's copy of the light pass in use with the
+        // The lamps' ray-traced shadows: the bundle's two passes, and TraceSix's copy of the light pass in use with the
         // part that lays the share into the lamps' light (its V2)
+        private bool LampsInView()
+        {
+            GeometryUtility.CalculateFrustumPlanes(_cam.cullingMatrix, _viewPlanes);
+            return GiLamps.AnyReaching(_viewPlanes, _cam.transform.position, LampViewMargin);
+        }
+
         private bool LampsWanted() => GiConfig.RtDirectLamps.Value && !GiTest.RtNoDirectLamps && _passLampRays >= 0 && _passLampTemporal >= 0
                                       && GiAssets.LightVis && GiLightPass.Active;
 
         private void FreeSun()
         {
-            foreach (RenderTexture rt in new[] { _sunO, _sunRaw, _sunHist[0], _sunHist[1], _sunDn[0], _sunDn[1] })
+            foreach (RenderTexture rt in new[] { _sunO, _sunRaw, _sunHist[0], _sunHist[1], _sunDn[0], _sunDn[1], _sunTint })
                 if (rt != null) { rt.Release(); Destroy(rt); }
-            _sunO = _sunRaw = _sunHist[0] = _sunHist[1] = _sunDn[0] = _sunDn[1] = null;
-            _pSunO = _pSunRaw = IntPtr.Zero;
+            _sunO = _sunRaw = _sunHist[0] = _sunHist[1] = _sunDn[0] = _sunDn[1] = _sunTint = null;
+            _pSunO = _pSunRaw = _pSunTint = IntPtr.Zero;
             _hadSun = false;
         }
 
         // The sun shadow's textures: its rays and their shadow one per 2 x 2 of the picture, the accumulated shadow per pixel.
         private bool EnsureSun(int w, int h)
         {
-            int sw = (w + 1) / 2, sh = (h + 1) / 2;
+            int sw = _shadowFull ? w : (w + 1) / 2, sh = _shadowFull ? h : (h + 1) / 2;
             bool ok = Created(_sunO) && Created(_sunRaw) && Created(_sunHist[0]) && Created(_sunHist[1]) && _sunO.width == sw && _sunO.height == sh
                       && _sunHist[0].width == w && _sunHist[0].height == h;
             if (ok) return true;
@@ -1322,7 +1548,23 @@ namespace TraceSix.Source
             return true;
         }
 
-        // (0.24.151) "Denoise Ray-Traced Shadows": RTSHADOWDN's two targets at the picture's size (made when first wanted)
+        // "Tinted Sunlight Through Glass": the colour along each sun ray (CSSun's GlassThrough, the sun rays' size), for the light
+        // pass's sun (TraceSixLight SunTint). Wanted while see-through glass is in the ray-traced scene.
+        private bool SunTintWanted() => GlassWanted() && !_cam.stereoEnabled;   // (the sun's rays: flat screen only)
+        // the glass in the scene with its colours (its tiles need the atlas), the setting on
+        private static bool GlassWanted() => GiConfig.RtGlassSun.Value && !GiTest.RtNoGlassTint && GiRt.GlassParts > 0 && GiConfig.RtTextures.Value;
+
+        private bool EnsureSunTint()
+        {
+            if (_sunO == null) return false;
+            if (Created(_sunTint) && _sunTint.width == _sunO.width && _sunTint.height == _sunO.height) return true;
+            if (_sunTint != null) { _sunTint.Release(); Destroy(_sunTint); }
+            _sunTint = Target("TraceSixRT Sun Through Glass", _sunO.width, _sunO.height, RenderTextureFormat.ARGBHalf);
+            _pSunTint = _sunTint != null ? _sunTint.GetNativeTexturePtr() : IntPtr.Zero;
+            return _pSunTint != IntPtr.Zero;
+        }
+
+        // "Denoise Ray-Traced Shadows": RTSHADOWDN's two targets at the picture's size (made when first wanted)
         private static bool EnsureDn(RenderTexture[] pp, string name, int w, int h)
         {
             if (Created(pp[0]) && Created(pp[1]) && pp[0].width == w && pp[0].height == h) return true;
@@ -1336,6 +1578,9 @@ namespace TraceSix.Source
 
         private bool ShadowDnWanted() => GiConfig.RtShadowDn.Value && !GiTest.RtNoShadowDn && _passShadowDn >= 0;
 
+        // "Shadow Rays": Full = a sun and a lamp shadow ray per pixel, Quarter = one per 2 x 2 (SixBench's rows override it)
+        private static bool ShadowRaysFull() => GiTest.RtShadowRays >= 0 ? GiTest.RtShadowRays == 1 : GiConfig.RtShadowRays.Value == RtShadowRaysMode.Full;
+
         // (0.24.115 / 0.24.155) The lamps' shadow rays (collected) into the share of the lamps' light that gets through, per pixel,
         // into b: the accumulation, ReSTIR DI's kept reservoirs, the denoiser; and that share with the camera it was made with,
         // for TraceSix's copy of the light pass. The state the next frame's rays pass reads is taken over by ApplyLampState.
@@ -1346,12 +1591,12 @@ namespace TraceSix.Source
             b.SetGlobalVector(IdSunP, sunP);
             b.SetGlobalVector(IdSunGrid, new Vector4(_sunO.width, _sunO.height, 0f, 0f));
             b.SetGlobalTexture(IdSunRaw, _sunRaw);
-            b.SetGlobalVector(IdLampP, new Vector4(!_hasPrev || !_hadLamp ? 1f : 0f, 0f, 0f, 0f));
+            b.SetGlobalVector(IdLampP, new Vector4(!_hasPrev || !_hadLamp ? 1f : 0f, Mathf.Max(LampHeldFrames, 0f), 0f, 0f));
             b.SetGlobalTexture(IdLampHist, _lampHist[lprev]);
             b.SetGlobalTexture(IdLampM2Hist, _lampM2[lprev]);
             bool ldn = ShadowDnWanted();
             b.SetGlobalFloat(IdShDn, ldn ? 1f : 0f);
-            // (0.24.154) ReSTIR DI: this frame's reservoirs kept for the next, each one's W zeroed where its lamp turned out blocked
+            // ReSTIR DI: this frame's reservoirs kept for the next, each one's W zeroed where its lamp turned out blocked
             _pendHadRes = lampRes;
             _pendResIdx = -1;
             if (lampRes)
@@ -1366,9 +1611,9 @@ namespace TraceSix.Source
             }
             // which kind of lamp answer the kernel gave: 0 one random pick, 1 two + one of the rest (bit 8), 2 ReSTIR DI (bit 16)
             b.SetGlobalFloat(IdLampTop3, lampRes ? 2f : GiAssets.LampTop3 ? 1f : 0f);
-            b.SetRenderTarget(new RenderTargetIdentifier[] { _lampHist[_lampCur], _lampM2[_lampCur] }, _lampHist[_lampCur]);
+            b.SetRenderTarget(GiMrt.Of(_lampHist[_lampCur], _lampM2[_lampCur]), _lampHist[_lampCur]);
             b.DrawProcedural(Matrix4x4.identity, _mat, _passLampTemporal, MeshTopology.Triangles, 3);
-            // (0.24.151) filtered for the light pass; the history stays as accumulated
+            // filtered for the light pass; the history stays as accumulated
             RenderTexture lampVis = _lampHist[_lampCur];
             if (ldn && EnsureDn(_lampDn, "TraceSixRT Lamp Shadow Denoised", w, h))
             {
@@ -1380,6 +1625,9 @@ namespace TraceSix.Source
             b.SetGlobalVector(IdLampVisUV, UVToView(proj));
             b.SetGlobalVector(IdLampVisSize, new Vector4(lampVis.width, lampVis.height, 0f, 0f));
             GiRt.LampVisFrame = Time.frameCount;
+            GiRt.LampVisTex = lampVis;
+            GiRt.LampVisW2V = w2v;
+            GiRt.LampVisUV = UVToView(proj);
         }
 
         // ReSTIR DI's state for the next frame - after this frame's rays pass (OnPreRender) has read the last frame's
@@ -1390,7 +1638,7 @@ namespace TraceSix.Source
             _pendResIdx = -1;
         }
 
-        // (0.24.154) "Reuse Lamp Choices": the bundle has the passes and the switch is on
+        // "Reuse Lamp Choices": the bundle has the passes and the switch is on
         private bool LampRestirWanted() => GiConfig.RtLampReuse.Value && !GiTest.RtNoLampReuse && GiAssets.LampRestir
                                            && _passLampRis >= 0 && _passLampSel >= 0 && _passLampResFin >= 0;
 
@@ -1439,19 +1687,48 @@ namespace TraceSix.Source
         }
 
         // ReflectSix's ray textures (their native pointers asked once per texture) and ours for their ends, at their size.
-        private bool EnsureRefl(RenderTexture o, RenderTexture d)
+        // o / d: ReflectSix's rays this frame (null: none); gw x gh: the game glass's (0: none) - then the rays handed over are ours
+        private bool EnsureRefl(RenderTexture o, RenderTexture d, int gw, int gh)
         {
-            if (o != _reflSrcO) { _reflSrcO = o; _pReflO = o.GetNativeTexturePtr(); }
-            if (d != _reflSrcD) { _reflSrcD = d; _pReflD = d.GetNativeTexturePtr(); }
-            bool ok = Created(_reflHit) && Created(_reflPick) && Created(_reflCell) && Created(_reflOut) && Created(_reflAlb) && _reflHit.width == o.width && _reflHit.height == o.height;
+            int w, h;
+            if (gw <= 0)
+            {
+                if (_reflRowsO != null) FreeReflRows();
+                if (o == null) return false;
+                if (o != _reflSrcO) { _reflSrcO = o; _pReflO = o.GetNativeTexturePtr(); }
+                if (d != _reflSrcD) { _reflSrcD = d; _pReflD = d.GetNativeTexturePtr(); }
+                w = o.width;
+                h = o.height;
+            }
+            else
+            {
+                bool keep = _reflNoSsr < ReflKeep && Created(_reflRowsO);
+                int tw = o != null ? o.width : keep ? _reflTopW : 0, th = o != null ? o.height : keep ? _reflTop : 0;
+                w = Mathf.Max(tw, gw);
+                h = th + gh;
+                if (!Created(_reflRowsO) || !Created(_reflRowsD) || _reflRowsO.width != w || _reflRowsO.height != h || _reflTop != th)
+                {
+                    FreeReflRows();
+                    _reflRowsO = Target("TraceSixRT Reflection Ray Starts", w, h, RenderTextureFormat.ARGBHalf);
+                    _reflRowsD = Target("TraceSixRT Reflection Ray Directions", w, h, RenderTextureFormat.ARGBHalf);
+                    if (!Created(_reflRowsO) || !Created(_reflRowsD)) { FreeReflRows(); return false; }
+                    _pReflRowsO = _reflRowsO.GetNativeTexturePtr();
+                    _pReflRowsD = _reflRowsD.GetNativeTexturePtr();
+                    _reflTop = th;
+                    _reflTopW = tw;
+                }
+                _pReflO = _pReflRowsO;
+                _pReflD = _pReflRowsD;
+            }
+            bool ok = Created(_reflHit) && Created(_reflPick) && Created(_reflCell) && Created(_reflOut) && Created(_reflAlb) && _reflHit.width == w && _reflHit.height == h;
             if (ok) return true;
             foreach (RenderTexture rt in new[] { _reflHit, _reflPick, _reflCell, _reflOut, _reflAlb })
                 if (rt != null) { rt.Release(); Destroy(rt); }
-            _reflHit = Target("TraceSixRT Reflection Ends", o.width, o.height, RenderTextureFormat.ARGBHalf);
-            _reflPick = Target("TraceSixRT Reflection Lamps", o.width, o.height, RenderTextureFormat.ARGBHalf);
-            _reflCell = Target("TraceSixRT Reflection Cells", o.width, o.height, RenderTextureFormat.ARGBHalf);
-            _reflOut = Target("TraceSixRT Reflections", o.width, o.height, RenderTextureFormat.ARGBHalf);
-            _reflAlb = Target("TraceSixRT Reflection Colours", o.width, o.height * 2, RenderTextureFormat.ARGB32);   // (0.24.155) the lower half: the glow
+            _reflHit = Target("TraceSixRT Reflection Ends", w, h, RenderTextureFormat.ARGBHalf);
+            _reflPick = Target("TraceSixRT Reflection Lamps", w, h, RenderTextureFormat.ARGBHalf);
+            _reflCell = Target("TraceSixRT Reflection Cells", w, h, RenderTextureFormat.ARGBHalf);
+            _reflOut = Target("TraceSixRT Reflections", w, h, RenderTextureFormat.ARGBHalf);
+            _reflAlb = Target("TraceSixRT Reflection Colours", w, h * 2, RenderTextureFormat.ARGB32);   // the lower half: the glow
             _pReflAlb = _reflAlb.GetNativeTexturePtr();
             _pReflHit = _reflHit.GetNativeTexturePtr();
             _pReflPick = _reflPick.GetNativeTexturePtr();
@@ -1497,7 +1774,58 @@ namespace TraceSix.Source
             return true;
         }
 
-        // (0.24.157) the stereo blend's textures at the traced grid's size: the shared output, and this eye's kept light
+        // ("Steady Edges") this eye's picture-size light history (made on first use, again when the size changes)
+        private bool EnsureFull(EyeHist e, int w, int h)
+        {
+            if (Created(e.full[0]) && Created(e.full[1]) && Created(e.fullD[0]) && Created(e.fullD[1]) && e.full[0].width == w && e.full[0].height == h)
+                return true;
+            FreeFull(e);
+            string tag = _stereo ? (e == _eyes[1] ? " (right)" : " (left)") : "";
+            for (int i = 0; i < 2; i++)
+            {
+                e.full[i] = Target("TraceSixRT Picture Light " + i + tag, w, h, RenderTextureFormat.ARGBHalf);
+                e.fullD[i] = Target("TraceSixRT Picture Depth " + i + tag, w, h, RenderTextureFormat.RGHalf);   // (g: own light kept)
+            }
+            return true;
+        }
+
+        private static void FreeFull(EyeHist e)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                if (e.full[i] != null) { e.full[i].Release(); Destroy(e.full[i]); }
+                if (e.fullD[i] != null) { e.fullD[i].Release(); Destroy(e.fullD[i]); }
+                e.full[i] = e.fullD[i] = null;
+            }
+            e.fullWas = false;
+        }
+
+        // ("Guided Light Rays") this eye's maps, whole tiles over the grid (made on first use, empty; again when the grid changes)
+        private static void EnsureGuide(EyeHist e, int gw, int gh)
+        {
+            int w = (gw + GuideTile - 1) / GuideTile * GuideTile, h = (gh + GuideTile - 1) / GuideTile * GuideTile;
+            if (Created(e.guide[0]) && Created(e.guide[1]) && e.guide[0].width == w && e.guide[0].height == h) return;
+            FreeGuide(e);
+            RenderTexture was = RenderTexture.active;
+            for (int i = 0; i < 2; i++)
+            {
+                e.guide[i] = Target("TraceSixRT Light Directions " + i, w, h, RenderTextureFormat.RGFloat);
+                RenderTexture.active = e.guide[i];
+                GL.Clear(false, true, Color.clear);
+            }
+            RenderTexture.active = was;
+        }
+
+        private static void FreeGuide(EyeHist e)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                if (e.guide[i] != null) { e.guide[i].Release(); Destroy(e.guide[i]); }
+                e.guide[i] = null;
+            }
+        }
+
+        // the stereo blend's textures at the traced grid's size: the shared output, and this eye's kept light
         private bool EnsureStereo(EyeHist me, int gw, int gh)
         {
             if (!Created(_stereoOut) || _stereoOut.width != gw || _stereoOut.height != gh)
@@ -1518,39 +1846,53 @@ namespace TraceSix.Source
         internal static Vector4 UVToView(Matrix4x4 p) => new Vector4(2f / p.m00, 2f / p.m11, (p.m02 - 1f) / p.m00, (p.m12 - 1f) / p.m11);
 
         // The rays' ends are lit from the light volumes: the indirect light must be running on this camera.
-        // (0.24.142) a stereo camera too, with "Ray Tracing In VR"
-        private bool RtOn() => GiConfig.RtTest.Value && !GiTest.RtOff && GiRt.Ready && GiConfig.On && GiProbes.Ready && GiAssets.Probes != null
-                               && (!_cam.stereoEnabled || GiConfig.VrSupport.Value && GiConfig.RtVr.Value) && _cam.allowHDR && _cam.actualRenderingPath == RenderingPath.DeferredShading;
+        // a stereo camera too, with GiConfig.RtVr (fixed off)
+        private bool RtOn() => Scope ? ScopeLightOn()
+                               : GiConfig.RtTest.Value && !GiTest.RtOff && GiRt.Ready && GiConfig.On && GiProbes.Ready && GiAssets.Probes != null
+                                 && (!_cam.stereoEnabled || GiConfig.VrSupport.Value && GiConfig.RtVr.Value) && _cam.allowHDR && _cam.actualRenderingPath == RenderingPath.DeferredShading;
 
-        // (0.24.95) "Ray-Traced Sun Shadows": Unity takes a light's command buffers when it culls - EFT's ContactShadows puts
-        // its own on in OnPreCull and takes them off in OnPreRender for that reason. Put on in OnPreRender (0.24.89-0.24.94)
-        // they were never taken: the sun rays were traced and nothing collected them. So the sun's two buffers are made
+        // "Ray-Traced Light In Scopes": the scope's rays light its picture this frame - only while the main picture is lit by
+        // rays (GiRt.Applying; never in VR) and the scope has its light pass (Indirect Light In Scopes). The scope's GiCamera asks the
+        // same in the same frame, and leaves its own last pass out then.
+        internal bool ScopeLightOn() =>
+            Scope && isActiveAndEnabled && !_scopeBroken && _cam != null && GiConfig.RtLightScopes.Value && GiConfig.Scopes.Value && GiRt.Applying
+            && GiConfig.RtTest.Value && !GiTest.RtOff && !GiTest.RtLate && !GiTest.RtNoTrace && GiRt.Ready && GiRt.PictureRays && GiConfig.On
+            && GiProbes.Ready && GiAssets.Probes != null && !_cam.stereoEnabled && _cam.allowHDR && _cam.actualRenderingPath == RenderingPath.DeferredShading;
+
+        // "Ray-Traced Sun Shadows": Unity takes a light's command buffers when it culls - EFT's ContactShadows puts
+        // its own on in OnPreCull and takes them off in OnPreRender for that reason. Put on in OnPreRender
+        // they are never taken: the sun rays are traced and nothing collects them. So the sun's two buffers are made
         // and put on the light here (OnPreRender takes them off, and gives the trace what was decided here).
         private void OnPreCull()
         {
             _sunFrame = false;
             _lampFrame = false;
             _lampEarly = false;
+            _lampIdle = false;
+            if (Scope) return;   // (the scope's sun and lamp shadow rays: GiRtScope)
             if (_mat == null || _passSunRays < 0 || _passSunTemporal < 0 || _passSunApply < 0 || !RtOn())
             {
                 GiSunWorld.Missed("the ray tracing is not running this frame");
                 return;
             }
-            // (0.24.142) VR: the light only for now - the sun's and the lamps' rays (their masks, their histories per eye) are
+            // VR: the light only for now - the sun's and the lamps' rays (their masks, their histories per eye) are
             // flat screen only; the game's own shadows stay
             if (_cam.stereoEnabled)
             {
                 GiSunWorld.Missed("VR: the sun's rays are flat screen only for now");
                 return;
             }
+            GiRtDynamic.SetHandsMotion();   // before both shadows' histories (the lamps' in the rays' buffer, the sun's at its mask)
             Light sunL = GiProbes.Sun;
             int w = _cam.pixelWidth, h = _cam.pixelHeight;
+            _shadowFull = ShadowRaysFull();
             bool sunOn = GiConfig.RtSunShadows.Value && !GiTest.RtNoSun && !GiTest.RtLate && !GiRaid.NoSunMap
                        && sunL != null && sunL.isActiveAndEnabled && sunL.shadows != LightShadows.None
                        && Shader.GetGlobalVector(IdGiSunDir).w > 0.5f && EnsureSun(w, h);
-            // (0.24.116) why not, for RayTracedWorld's log when it gives the game its shadows back
+            // why not, for RayTracedWorld's log when it gives the game its shadows back
             if (!sunOn)
-                GiSunWorld.Missed(!GiConfig.RtSunShadows.Value || GiTest.RtNoSun ? "Ray-Traced Sun Shadows is off"
+                GiSunWorld.Missed(!GiConfig.RtSunShadows.Value ? "Ray-Traced Sun Shadows is off"
+                    : GiTest.RtNoSun ? "SixBench switched the sun's rays off"
                     : GiTest.RtLate ? "SixBench traces after the lighting"
                     : GiRaid.NoSunMap ? "this map never has ray-traced sun shadows (Factory, the Lab, the Labyrinth)"
                     : sunL == null ? "no sun light found"
@@ -1558,12 +1900,25 @@ namespace TraceSix.Source
                     : sunL.shadows == LightShadows.None ? "the game gave the sun light no shadows"
                     : Shader.GetGlobalVector(IdGiSunDir).w <= 0.5f ? "the sun is down or lights nothing"
                     : "its textures could not be made");
-            // (0.24.115) the lamps' shadow rays go through the sun's (its textures, its pixel of each 2 x 2, its D3D12 kernel) - at
+            // the lamps' shadow rays go through the sun's (its textures, its pixel of each 2 x 2, its D3D12 kernel) - at
             // night too, with the sun's part off
-            bool lampOn = LampsWanted() && EnsureSun(w, h) && EnsureLamp(w, h);
+            bool lampWant = LampsWanted();
+            _lampIdle = lampWant && SkipLampsOutOfView && !LampsInView();
+            bool lampOn = lampWant && !_lampIdle && EnsureSun(w, h) && EnsureLamp(w, h);
+            if (_lampIdle)
+            {
+                GiRt.LampIdleFrame = Time.frameCount;
+                if (!_saidIdle)
+                {
+                    _saidIdle = true;
+                    Plugin.LogDetail("[TraceSix] Ray-traced lamp shadows: no lit lamp reaches the view - their rays skipped until one does.");
+                }
+            }
+            // (back from a skip: this frame's share is made before the lighting, so the lamps take it at once)
+            else if (lampOn && !GiTest.RtLate && !GiTest.RtNoTrace) GiLightPass.ShareThisFrame();
             if (!sunOn && !lampOn) return;
             int slot = Time.frameCount & 3, sunPhase = Time.frameCount & 3;   // (OnPreRender's slot: the same frame)
-            _sunP = new Vector4((sunPhase == 1 || sunPhase == 2) ? 1f : 0f, (sunPhase == 1 || sunPhase == 3) ? 1f : 0f, (!_hasPrev || !_hadSun) ? 1f : 0f, 0f);
+            _sunP = new Vector4((sunPhase == 1 || sunPhase == 2) ? 1f : 0f, (sunPhase == 1 || sunPhase == 3) ? 1f : 0f, (!_hasPrev || !_hadSun) ? 1f : 0f, _shadowFull ? 1f : 0f);
             _lampFrame = lampOn;
             if (!sunOn) return;
             int prev = _sunCur;
@@ -1579,28 +1934,54 @@ namespace TraceSix.Source
             sb.SetGlobalVector(IdSunP, _sunP);
             sb.SetGlobalVector(IdSunGrid, new Vector4(_sunO.width, _sunO.height, 0f, 0f));
             sb.SetGlobalTexture(IdSunRaw, _sunRaw);
+            sb.SetGlobalTexture(IdSunStart, _sunO);   // (RTSUNTEMPORAL: an answer that isn't to these starts)
             sb.SetGlobalTexture(IdSunHist, _sunHist[prev]);
+            // the glass's colour for the light pass's sun (reset after the lighting: the scope's light pass reads none of it)
+            _tintFrame = SunTintWanted() && EnsureSunTint();
+            if (_tintFrame) sb.SetGlobalTexture(IdSunTint, _sunTint);
+            sb.SetGlobalVector(IdSunTintP, new Vector4(_tintFrame ? 1f : 0f, _shadowFull ? 1f : 2f, Mathf.Clamp01(GiConfig.GlassTint.Value),
+                                                    Mathf.Clamp01(GiConfig.GlassAlpha.Value)));
+            sb.SetGlobalVector(IdSunTintQ, new Vector4(Mathf.Max(GiTest.GlassSunDeepen, 0f), Mathf.Clamp01(GiTest.GlassSunDarkest),
+                                                      Mathf.Max(GiTest.GlassSunGather, 1f), 0f));
+            if (_shadowFull)
+            {
+                // Full's penumbra filter (RTSUNTEMPORAL's FullRes): a pixel's size per metre of depth = the picture's height at
+                // 1 m / its height in pixels
+                Matrix4x4 pj = _cam.projectionMatrix;
+                sb.SetGlobalVector(IdSunPen, new Vector4(Mathf.Tan(Mathf.Clamp(GiConfig.RtSunSoft.Value, 0f, 3f) * Mathf.Deg2Rad), 2f / pj.m11 / h,
+                                                         Mathf.Max(SunPenumbraMaxBlur, 1f), Mathf.Max(SunHeldFrames, 1f)));
+                sb.SetGlobalVector(IdSunPenB, new Vector4(Mathf.Max(SunPenumbraScale, 0f), Mathf.Max(SunBlockerSearch, 1f), Mathf.Max(SunHeldClamp, 0f),
+                                                          Time.frameCount & 1023));
+            }
+            sb.SetGlobalFloat(IdSunHold, Mathf.Clamp(SunHoldFrames, 0f, 20f));
             bool dn = ShadowDnWanted();
             sb.SetGlobalFloat(IdShDn, dn ? 1f : 0f);
+            GiRtDynamic.SetShadowMotion(sb);
             sb.SetRenderTarget(_sunHist[_sunCur]);
             sb.DrawProcedural(Matrix4x4.identity, _mat, _passSunTemporal, MeshTopology.Triangles, 3);
-            // (0.24.151) filtered for the mask; the history stays as accumulated
-            if (dn && EnsureDn(_sunDn, "TraceSixRT Sun Shadow Denoised", w, h))
+            // filtered for the mask; the history stays as accumulated. Full: its own filter is in RTSUNTEMPORAL
+            if (dn && !_shadowFull && EnsureDn(_sunDn, "TraceSixRT Sun Shadow Denoised", w, h))
             {
                 ShadowDn(sb, _sunHist[_sunCur], null, _sunDn, false);
                 sb.SetGlobalTexture(IdSunTex, _sunDn[0]);
             }
             else sb.SetGlobalTexture(IdSunTex, _sunHist[_sunCur]);
+            bool watch = GiSunFlicker.On;
+            if (watch) GiSunFlicker.TakeRays(sb, _sunO, _sunRaw, w, h);
             sa.Clear();
-            GiSunWorld.Want(GiConfig.RtSunShadowMode.Value == RtSunMode.RayTracedWorld);   // (the sun's buffers go on: they can replace it)
+            GiSunWorld.Want(true);   // (the sun's buffers go on: they replace the game's shadow of the map)
+            // GiCloth's glow reads this render's ray-traced sun shadow (GiCloth.SunRays gave the cloth its rays); its own buffer
+            // clears the switch after
+            sa.SetGlobalFloat(IdClothRtSun, 1f);
             sa.DrawProcedural(Matrix4x4.identity, _mat, _passSunApply, MeshTopology.Triangles, 3);   // (into the mask: the active target)
+            if (watch) GiSunFlicker.TakeMask(sa);
             RenderTexture far = DistantMask(w, h);
             if (far != null)
             {
                 sa.SetRenderTarget(far);
-                // (RayTracedWorld too: EFT draws its distant shadow from a list of the map's meshes made once, so switching
-                // their shadows off leaves it - its part goes, the rays' takes it over)
-                if (GiConfig.RtSunShadowMode.Value == RtSunMode.RayTracedWorld) sa.ClearRenderTarget(false, true, Color.white);
+                // (EFT draws its distant shadow from a list of the map's meshes made once, so switching their shadows off leaves
+                // it - its part goes, the rays' takes it over)
+                sa.ClearRenderTarget(false, true, Color.white);
                 sa.DrawProcedural(Matrix4x4.identity, _mat, _passSunApply, MeshTopology.Triangles, 3);
             }
             DetachSun();
@@ -1608,10 +1989,11 @@ namespace TraceSix.Source
             sunL.AddCommandBuffer(LightEvent.AfterScreenspaceMask, sa);
             _sunLight = sunL;
             _sunFrame = true;
+            GiSunWorld.KeepMaskFor(_cam);   // (else a view with nothing else casting gets no shadow mask)
             if (!_saidSun)
             {
                 _saidSun = true;
-                Plugin.LogDetail("[TraceSix] Ray tracing: sun shadows ray-traced (" + _sunO.width + "x" + _sunO.height + " rays) into the shadow mask of '" + sunL.name + "'"
+                Plugin.LogDetail("[TraceSix] Ray tracing: sun shadows ray-traced (" + _sunO.width + "x" + _sunO.height + " rays, " + (_shadowFull ? "one per pixel" : "one per 2 x 2") + ") into the shadow mask of '" + sunL.name + "'"
                     + (far != null ? " and EFT's distant-shadow mask" : " (EFT precomputes no distant-shadow mask here: Unity's only)") + ", put on the light at culling.");
             }
         }
@@ -1645,11 +2027,17 @@ namespace TraceSix.Source
                 _passLampRays = _mat.FindPass("RTLAMPRAYS");       // ("Ray-Traced Direct Lamp Shadows": without them, none)
                 _passLampTemporal = _mat.FindPass("RTLAMPTEMPORAL");
                 _passPre = _mat.FindPass("RTPREBLUR");
+                _passGuideKeep = _mat.FindPass("RTGUIDEKEEP");
+                _passGuideAdd = _mat.FindPass("RTGUIDEADD");
                 _passStab = _mat.FindPass("RTSTABILIZE");
-                _passStereo = _mat.FindPass("RTSTEREO");          // ("Stereo Blend In VR": without it, each eye's own light)
+                _passStereo = _mat.FindPass("RTSTEREO");
+                _passFull = _mat.FindPass("RTFULLHIST");          // ("Stereo Blend In VR": without it, each eye's own light)
                 _mat.SetFloat("_GiSkyTest", 5f);   // (RTAPPLY, as GiCamera's last pass: not the sky's pixels)
                 if (_passRays < 0 || _passShade < 0 || _passTemporal < 0 || _passBlur < 0 || _passView < 0 || _passApply < 0)
+                {
+                    _scopeBroken = Scope;
                     Plugin.MyLog.LogWarning("[TraceSix] Ray tracing: the tracesix bundle lacks one of its passes (RTRAYS / RTSHADE / RTTEMPORAL / RTBLUR / RTVIEW / RTAPPLY). Rebuild the bundle.");
+                }
             }
             if (_cam.stereoEnabled && !on && !_saidVrOff && GiConfig.VrSupport.Value && GiConfig.RtVr.Value && GiConfig.RtTest.Value && GiRt.Ready)
             {
@@ -1662,18 +2050,39 @@ namespace TraceSix.Source
                 Detach();
                 return;
             }
-            // (0.24.146) VR: this eye's histories in
+            // the light's and its AO's histories take your hands' motion too (once a frame: OnPreCull's call, which in VR
+            // stops before it, or this one)
+            if (!Scope) GiRtDynamic.SetHandsMotion();
+            // (the scope: a gap longer than ScopeSix's skipped frames (up to 2) - its camera switched off between aims - and its
+            // history starts over)
+            if (Scope && Time.frameCount - _scopeLastFrame > 4) Detach();
+            if (Scope)
+            {
+                _scopeLastFrame = Time.frameCount;
+                _scopeDrawn++;
+            }
+            // VR: this eye's histories in
             bool stereo = _cam.stereoEnabled;
             var eye = _cam.stereoActiveEye == Camera.MonoOrStereoscopicEye.Right ? Camera.StereoscopicEye.Right : Camera.StereoscopicEye.Left;
             int eyeIdx = stereo && eye == Camera.StereoscopicEye.Right ? 1 : 0;
             UseEye(eyeIdx);
             // For ReflectSix: the rays run on this camera this frame - it makes its off-screen reflection rays for them
             // (flat screen only: in VR it keeps its voxel march)
-            if (!stereo) Shader.SetGlobalFloat(IdRtFrame, Time.frameCount);
-            int w = _cam.pixelWidth, h = _cam.pixelHeight, step = Mathf.Clamp(GiConfig.RtStep.Value, 1, 4), rays = GiTest.RtRays > 0 ? GiTest.RtRays : Mathf.Clamp(GiConfig.RtRays.Value, 1, 16);   // (GiTest: SixBench's detail run)
-            int gw = (w + step - 1) / step, gh = (h + step - 1) / step;
-            if (!AllCreated() || w != _w || h != _h || step != _step || rays != _rays || stereo != _stereo)
+            if (!stereo && !Scope) Shader.SetGlobalFloat(IdRtFrame, Time.frameCount);
+            // The light rays only while something shows them: with RT Global Illumination off (and no debug view) the
+            // picture is the voxel light's, and they were traced, lit and denoised for nothing. The sun's, the lamps', the
+            // reflections' and the extra sets' rays run without them (c[29] + 128: the D3D12 side skips CSMain). Their buffers
+            // are then a token size: at Pixel Step's size they held 100+ MB (and their D3D12 copies) for nothing.
+            RtViewMode view = Scope ? RtViewMode.Off : GiConfig.RtView.Value;   // (no debug views in a scope)
+            bool apply = Scope || GiConfig.RtApply.Value;
+            bool lightRays = apply || view != RtViewMode.Off;
+            int w = _cam.pixelWidth, h = _cam.pixelHeight;
+            int step = lightRays ? Mathf.Clamp(Scope ? GiConfig.RtScopeStep.Value : GiConfig.RtStep.Value, 1, 4) : 1;
+            int rays = !lightRays ? 1 : GiTest.RtRays > 0 ? GiTest.RtRays : Mathf.Clamp(GiConfig.RtRays.Value, 1, 16);   // (GiTest: SixBench's detail run)
+            int gw = lightRays ? (w + step - 1) / step : TokenGrid, gh = lightRays ? (h + step - 1) / step : TokenGrid;
+            if (!AllCreated() || w != _w || h != _h || step != _step || rays != _rays || stereo != _stereo || lightRays != _lightSized)
             {
+                _lightSized = lightRays;
                 _stereo = stereo;
                 Detach();   // the buffers name the textures: made anew below
                 FreeTargets();
@@ -1685,16 +2094,17 @@ namespace TraceSix.Source
                 _pick = Target("TraceSixRT Lamp Picks", gw, gh * rays, RenderTextureFormat.ARGBHalf);
                 _pick2 = Target("TraceSixRT Second Lamp Picks", gw, gh * rays, RenderTextureFormat.ARGBHalf);
                 _cell = Target("TraceSixRT Cell Reads", gw, gh * rays, RenderTextureFormat.ARGBHalf);
-                _alb = Target("TraceSixRT Hit Colours", gw, gh * rays * 2, RenderTextureFormat.ARGB32);   // (0.24.155) the lower half: the hits' glow
+                // the second band: the hits' glow; bands 2 - 5: the glass on the rays' ways (TraceSixProbes RtGlassAt)
+                _alb = Target("TraceSixRT Hit Colours", gw, gh * rays * 6, RenderTextureFormat.ARGB32);
                 _pAlb = _alb.GetNativeTexturePtr();
                 _raw = Target("TraceSixRT Raw Light", gw, gh, RenderTextureFormat.ARGBHalf);
                 _hitD = Target("TraceSixRT Ray Lengths", gw, gh, RenderTextureFormat.RHalf);
                 _blur = Target("TraceSixRT Blurred Once", gw, gh, RenderTextureFormat.ARGBHalf);
                 _final = Target("TraceSixRT Light", gw, gh, RenderTextureFormat.ARGBHalf);
-                _pre = Target("TraceSixRT Pre-Blurred Light", gw, gh, RenderTextureFormat.ARGBHalf);   // (1.0.0) "Pre-Blur"
+                _pre = Target("TraceSixRT Pre-Blurred Light", gw, gh, RenderTextureFormat.ARGBHalf);   // "Pre-Blur"
                 _tmpLight = Target("TraceSixRT Accumulated Unclamped", gw, gh, RenderTextureFormat.ARGBHalf);
                 for (int i = 0; i < 2; i++) _var[i] = Target("TraceSixRT Variance " + i, gw, gh, RenderTextureFormat.RHalf);
-                // (0.24.145) the histories: each eye's in VR
+                // the histories: each eye's in VR
                 for (int e = 0; e < (stereo ? 2 : 1); e++)
                 {
                     EyeHist eh = _eyes[e];
@@ -1723,6 +2133,8 @@ namespace TraceSix.Source
                 _pOut[2] = _pick.GetNativeTexturePtr();
                 _pOut[3] = _pick2.GetNativeTexturePtr();
                 _pOut[4] = _cell.GetNativeTexturePtr();
+                for (int i = 0; i < 5; i++) _pOutScope[i] = _pOut[i];
+                _pOutScope[5] = _pAlb;
                 _w = w;
                 _h = h;
                 _step = step;
@@ -1733,121 +2145,174 @@ namespace TraceSix.Source
 
             Vector3 pos = _cam.transform.position;
             Matrix4x4 proj = _cam.projectionMatrix, w2v = _cam.worldToCameraMatrix;
-            // (0.24.142) VR: the eye's own view and projection (an eye's frustum is off-centre), its position from its view
+            // VR: the eye's own view and projection (an eye's frustum is off-centre), its position from its view
             if (stereo) EyeCamera(eye, out proj, out w2v, out pos);
-            float len = GiConfig.RtLength.Value, cover = GiConfig.RtCover.Value;
+            float len = GiTest.RtLength > 0f ? GiTest.RtLength : GiConfig.RtLength.Value, cover = GiConfig.RtCover.Value;
             bool denoise = GiConfig.RtDenoise.Value && !GiTest.RtNoDenoise;
-            // (0.24.92) the albedo view replaces the light rays with the camera's: what was kept from them is no history
-            RtViewMode view = GiConfig.RtView.Value;
+            // the albedo view replaces the light rays with the camera's: what was kept from them is no history
             bool albView = view == RtViewMode.Albedo || view == RtViewMode.AlbedoVsGame;
             if (albView != _wasAlbView) _hasPrev = false;
             _wasAlbView = albView;
+            bool lightPrev = _hasPrev && _lightRan;   // (their histories are last frame's only if they ran then)
             // The history is used when last frame ran the denoiser with this camera's buffers (else it starts over).
-            bool reset = !_hasPrev || !_wasDenoised;
+            bool reset = !lightPrev || !_wasDenoised;
             int prev = _cur;
             _cur ^= 1;
 
             // This frame's parameters into a slot of their own: the render thread reads them when it gets to the
             // event, which can be a frame after this.
-            int slot = stereo ? ((Time.frameCount & 1) << 1) | eyeIdx : Time.frameCount & 3;   // (0.24.145: VR, a slot per eye)
+            int slot = stereo ? ((Time.frameCount & 1) << 1) | eyeIdx : Time.frameCount & 3;   // (VR: a slot per eye)
             Vector4 sun = Shader.GetGlobalVector(IdSunDir);
             _c[0] = sun.x; _c[1] = sun.y; _c[2] = sun.z; _c[3] = sun.w;
-            _c[4] = gw; _c[5] = gh * rays; _c[6] = Time.frameCount & 0xffff; _c[7] = cover;
+            _c[4] = gw; _c[5] = gh * rays; _c[6] = RaysFrame & 0xffff; _c[7] = cover;   // (the checkerboard's parity: as _GiRtParams.y)
             _c[8] = pos.x; _c[9] = pos.y; _c[10] = pos.z; _c[11] = 0f;   // the ray starts are kept relative to this
             bool lampShadows = true, bounce = GiConfig.RtBounce.Value && !GiTest.RtNoBounce;
-            int lamps = lampShadows && GiConfig.Lamps.Value ? GiLamps.CopyLamps(_lamps, pos) : 0;
+            // (the scope: the list the shaders hold now - CopyLamps picks and renumbers it, once a frame, for the main picture)
+            int lamps = !lampShadows || !GiConfig.Lamps.Value ? 0 : Scope ? GiLamps.PackShown(_lamps) : GiLamps.CopyLamps(_lamps, pos);
             _c[11] = lamps;
             _c[12] = lampShadows ? 1f : 0f; _c[13] = bounce ? 1f : 0f; _c[14] = len;
-            _c[15] = GiConfig.SunPassOwn.Value ? 1f : 0f;   // (0.24.125, a test: CSSun's BlockedSun)
+            _c[15] = GiConfig.SunPassOwn.Value ? 1f : 0f;   // (a test: CSSun's BlockedSun)
             bool vis = !GiTest.RtNoVis && _passOpen >= 0;
             RenderTexture open = vis ? GiRt.OpenCells() : null;
-            bool reuse = GiConfig.RtReuse.Value && !GiTest.RtNoReuse;
-            // (0.24.82) half the pixels traced a frame (needs the reuse), shorter sun rays
-            bool half = GiConfig.RtHalf.Value && reuse && !GiTest.RtFullRate && _hasPrev;
+            bool reuse = lightRays && GiConfig.RtReuse.Value && !GiTest.RtNoReuse;
+            // half the pixels traced a frame (needs the reuse), shorter sun rays
+            bool half = GiConfig.RtHalf.Value && reuse && !GiTest.RtFullRate && lightPrev;
             _c[16] = vis ? 1f : 0f; _c[17] = reuse ? 1f : 0f; _c[18] = half ? 1f : 0f;
-            _c[19] = GiTest.RtVisNoLimit ? 0f : Mathf.Clamp(GiConfig.RtCellVisRays.Value, 0, 20);   // (0.24.141) SeenCell's most check rays
+            _c[19] = GiTest.RtVisNoLimit ? 0f : Mathf.Clamp(GiConfig.RtCellVisRays.Value, 0, 20);   // SeenCell's most check rays
             _c[20] = GiTest.RtSun1000 ? 1000f : GiConfig.RtSunLen.Value;
-            // (0.24.86) "Ambient Occlusion": AOSix's (it shortens its reach on _GiRtLitFrame) or the ray-traced one
+            // "Ambient Occlusion": AOSix's (it shortens its reach on _GiRtLitFrame) or the ray-traced one
             RtAoMode aoMode = GiTest.RtAo >= 0 ? (RtAoMode)GiTest.RtAo : GiConfig.RtAo.Value;
-            bool rtAo = !stereo && aoMode == RtAoMode.RayTraced && _passAoRays >= 0 && _passAoTemporal >= 0 && _passAoBlur >= 0 && EnsureAo(w, h);
+            bool rtAo = lightRays && !stereo && !Scope && aoMode == RtAoMode.RayTraced && _passAoRays >= 0 && _passAoTemporal >= 0 && _passAoBlur >= 0 && EnsureAo(w, h);
             if (!rtAo && _aoO != null) FreeAo();
             float aoRadius = Mathf.Clamp(GiConfig.RtAoRadius.Value, 0.05f, 1.5f);
             _c[21] = rtAo ? 1f : 0f; _c[22] = aoRadius; _c[23] = Mathf.Clamp(GiConfig.RtAoRays.Value, 1, 8);
-            // (0.24.89) materials: a light ray's cone (its bounce is soft: mostly the small atlas), a reflection ray's (about a
+            // materials: a light ray's cone (its bounce is soft: mostly the small atlas), a reflection ray's (about a
             // pixel), the tile size (0 = hits take the voxels' colour) and tiles a row
             bool tex = GiRt.AtlasTile > 0 && GiConfig.RtTextures.Value && !GiTest.RtNoTex;
             _c[24] = albView ? 0.0015f : 0.05f;   // (the albedo view's rays: as sharp as a reflection's)
             _c[25] = 0.0015f; _c[26] = tex ? GiRt.AtlasTile : 0f; _c[27] = GiRt.AtlasCols;
-            // (0.24.89) the sun's shadow: traced with the light rays (so they must start before the game's lighting), into the
+            // the sun's shadow: traced with the light rays (so they must start before the game's lighting), into the
             // sun's shadow mask - only while the sun is up and the game gives it shadows
-            // (0.24.95) decided in OnPreCull, where the sun's buffers went on the light; off it now, culling has taken them (and
+            // decided in OnPreCull, where the sun's buffers went on the light; off it now, culling has taken them (and
             // no other camera's culling takes them)
             bool sunOn = _sunFrame && _sunO != null;
-            bool lampOn = _lampFrame && _sunO != null && _lampO != null;   // (0.24.115) decided in OnPreCull with the sun's
-            // (0.24.154) "Reuse Lamp Choices": the lamp choice by ReSTIR DI (this frame's rays pass, its kernel bit, the share's decode)
+            bool lampOn = _lampFrame && _sunO != null && _lampO != null;   // decided in OnPreCull with the sun's
+            bool tintOn = sunOn && _tintFrame && _sunTint != null;
+            _tintFrame = false;
+            // "Tinted Sunlight Through Glass" in the light rays (RT Global Illumination) too
+            bool glassBands = lightRays && GlassWanted();
+            // "Reuse Lamp Choices": the lamp choice by ReSTIR DI (this frame's rays pass, its kernel bit, the share's decode)
             bool lampRes = lampOn && LampRestirWanted() && EnsureLampRes(_lampO.width / 2, _lampO.height);
             _sunFrame = _lampFrame = false;
             DetachSun();
-            if (!sunOn && !lampOn && _sunO != null) FreeSun();
-            if (!lampOn && _lampO != null) FreeLamp();
-            // (c[29]: what the D3D12 side's sun kernel runs - 1 the sun, 2 the lamps' shadow rays (0.24.115), 3 both)
-            _c[28] = Mathf.Clamp(GiConfig.RtSunSoft.Value, 0f, 3f) * Mathf.Deg2Rad; _c[29] = (sunOn ? 1f : 0f) + (lampOn ? 2f : 0f)
-                + (lampRes ? 16f : lampOn && GiAssets.LampTop3 ? 8f : 0f);   // (0.24.153) 8: the two lamps that light each point most + one of the rest, each with a shadow ray; (0.24.154) 16: the lamps RTLAMPRIS chose (ReSTIR DI)
-            // (0.24.98) RayTracedWorld: what keeps the game's sun shadow, out of the sun's rays - within the game's shadow distance
-            _c[30] = GiConfig.RtSunShadowMode.Value == RtSunMode.RayTracedWorld ? 1f : 0f; _c[31] = QualitySettings.shadowDistance;
+            if (!sunOn && !lampOn && !_lampIdle && _sunO != null) FreeSun();   // (kept while the lamps' rays only wait for a lamp)
+            if (!lampOn && !_lampIdle && _lampO != null) FreeLamp();
+            // (c[29]: what the D3D12 side's sun kernel runs - 1 the sun, 2 the lamps' shadow rays , 3 both)
+            _c[28] = Mathf.Clamp(GiConfig.RtSunSoft.Value, 0f, 3f) * Mathf.Deg2Rad; _c[29] = (sunOn ? 1f : 0f) + (lampOn ? 2f : 0f) + (tintOn ? 4f : 0f)
+                + (lampRes ? 16f : lampOn && GiAssets.LampTop3 ? 8f : 0f)   // 8: the two lamps that light each point most + one of the rest, each with a shadow ray; 16: the lamps RTLAMPRIS chose (ReSTIR DI)
+                + (sunOn && _shadowFull ? (GiTest.RtSunAnyHit ? 96f : 32f) : 0f)   // 32: each blocked sun ray's blocker distance ("Shadow Rays" Full; + 64: the first hit found)
+                + (lightRays ? 0f : 128f)   // 128: no light rays this frame
+                + (glassBands ? 256f : 0f)   // 256: the glass on the light rays' ways into the hit colours' bands 2 - 5
+                + (GiCloth.AnyLight ? 1024f : 0f);   // 1024: "Light Through Cloth" - a cloth hit's shaded side gets the sun on its far side
+            // (gSunP.z: SixBench's cutout tests; w: Lamp Size)
+            _c[30] = (GiTest.RtSunPastCutouts ? 1f : 0f) + GiRt.LightCutoutBits();
+            _c[31] = Mathf.Clamp(GiConfig.RtLampSize.Value, 0f, 50f) * 0.01f;   // "Lamp Size": the lamps' radius (m) for their shadow rays
             bool sunRays = sunOn || lampOn;
-            GiRt.SetExtra(slot, _pAlb, sunRays ? _pSunO : IntPtr.Zero, sunRays ? _pSunRaw : IntPtr.Zero, lampOn ? _pLampO : IntPtr.Zero, IntPtr.Zero);
+            if (!Scope)
+            {
+                GiRt.SetExtra(slot, _pAlb, sunRays ? _pSunO : IntPtr.Zero, sunRays ? _pSunRaw : IntPtr.Zero, lampOn ? _pLampO : IntPtr.Zero, tintOn ? _pSunTint : IntPtr.Zero);
+                GiRt.SetAo(slot, rtAo ? _pAoO : IntPtr.Zero, rtAo ? _pAoN : IntPtr.Zero, rtAo ? _pAoRaw : IntPtr.Zero);
+            }
             Vector4 sunP = _sunP;
-            GiRt.SetAo(slot, rtAo ? _pAoO : IntPtr.Zero, rtAo ? _pAoN : IntPtr.Zero, rtAo ? _pAoRaw : IntPtr.Zero);
-            // (0.24.87) ReflectSix's off-screen reflection rays, when it made them for this frame or the last (its pass runs
+            // ReflectSix's off-screen reflection rays, when it made them for this frame or the last (its pass runs
             // at AfterReflections, before the trace is started): traced with these, their ends lit by RTREFLSHADE
             var reflO = Shader.GetGlobalTexture(IdSsrRayO) as RenderTexture;
             var reflD = Shader.GetGlobalTexture(IdSsrRayD) as RenderTexture;
             float reflAt = Shader.GetGlobalFloat(IdSsrRayFrame);
-            bool refl = !stereo && !GiTest.RtNoRefl && _passReflShade >= 0 && reflAt > 0f && Time.frameCount - reflAt <= 1f
-                        && Created(reflO) && Created(reflD) && reflO.width == reflD.width && reflO.height == reflD.height && EnsureRefl(reflO, reflD);
+            bool reflCan = !stereo && !Scope && !GiTest.RtNoRefl && _passReflShade >= 0;
+            bool ssr = reflCan && reflAt > 0f && Time.frameCount - reflAt <= 1f
+                       && Created(reflO) && Created(reflD) && reflO.width == reflD.width && reflO.height == reflD.height;
+            // the game glass's and the scope glass's mirror rays under ReflectSix's (GiRtGameGlassRefl)
+            bool glassRefl = reflCan && GiRtGameGlassRefl.Want(_mat, pos);
+            _reflNoSsr = ssr ? 0 : _reflNoSsr + 1;
+            bool refl = (ssr || glassRefl) && EnsureRefl(ssr ? reflO : null, ssr ? reflD : null,
+                glassRefl ? GiRtGameGlassRefl.GridW(w) : 0, glassRefl ? GiRtGameGlassRefl.Rows(h) : 0);
             if (!refl && _reflOut != null) FreeRefl();
-            GiRt.SetRefl(slot, refl ? _pReflO : IntPtr.Zero, refl ? _pReflD : IntPtr.Zero, refl ? _pReflHit : IntPtr.Zero,
+            if (!Scope) GiRt.SetRefl(slot, refl ? _pReflO : IntPtr.Zero, refl ? _pReflD : IntPtr.Zero, refl ? _pReflHit : IntPtr.Zero,
                 refl ? _pReflPick : IntPtr.Zero, refl ? _pReflCell : IntPtr.Zero, refl ? _pReflAlb : IntPtr.Zero);
-            if (refl) Shader.SetGlobalFloat(IdReflFrame, Time.frameCount);
-            GiRt.SetFrame(slot, _pRayO, _pRayD, reuse ? _pRayV : IntPtr.Zero, open != null ? GiRt.OpenPtr : IntPtr.Zero, _pOut, _c, _lamps);
+            if (refl && ssr) Shader.SetGlobalFloat(IdReflFrame, Time.frameCount);
+            // ReflectSix's rays stop at the see-through glass and show it (CSRefl, c[29] + 512; RTREFLSHADE) - it is see-through
+            // to every other ray
+            if (refl && GiRt.GlassParts > 0 && GiGlass.Active && !GiTest.GlassReflOff) _c[29] += 512f;
+            // which cells hold light: the light rays' cell check and the reflections' (CSRefl)
+            if (!lightRays && !refl)
+            {
+                vis = false;
+                open = null;
+                _c[16] = 0f;
+            }
+            if (Scope)
+                GiRt.SetScopeLight(slot, _pRayO, _pRayD, reuse ? _pRayV : IntPtr.Zero, open != null ? GiRt.OpenPtr : IntPtr.Zero, _pOutScope, _c, _lamps, lamps);
+            else
+            {
+                // FogSix's sun shadow map, riding this trace (its constants from these)
+                GiRtFogMap.Prepare(slot, _c, pos, !stereo && !GiTest.RtNoTrace);
+                GiRt.SetFrame(slot, _pRayO, _pRayD, reuse ? _pRayV : IntPtr.Zero, open != null ? GiRt.OpenPtr : IntPtr.Zero, _pOut, _c, _lamps);
+            }
 
-            bool apply = GiConfig.RtApply.Value;
             if (_cbTrace == null) _cbTrace = new CommandBuffer { name = "TraceSix RT" };
             if (_cbRays == null) _cbRays = new CommandBuffer { name = "TraceSix RT Rays" };
             CommandBuffer cb = _cbTrace;
             cb.Clear();
             _cbRays.Clear();
+            cb.SetGlobalVector(IdSunTintP, Vector4.zero);   // (the sun's light pass has drawn: no other camera's takes this tint)
             // "Trace During Lighting": the rays (they need only depth and normals) made and the trace started before
             // the game lights the frame, so the GPU traces on its compute queue while it lights it; collected after
             // lighting, where the light is needed. Off: both after lighting, back to back, as before.
             bool early = !GiTest.RtLate;
             CommandBuffer rc = early ? _cbRays : cb;
             var grid = new Vector4(gw, gh, step, rays);
+            // "Move Traced Pixels": the traced pixel moves round its block from frame to frame - only with Steady Edges, which keeps
+            // a pixel's own light between the frames that trace it; else the block's middle, as before
+            EyeHist se = _eyes[_eye], so = _eyes[_eye ^ 1];
+            bool moving = lightRays && step > 1 && GiConfig.RtMovePixels.Value && !GiTest.RtStillPixels
+                          && GiConfig.RtSteadyEdges.Value && !GiTest.RtNoSteadyEdges && _passFull >= 0;
+            se.prevSpot = se.spot;
+            se.spot = moving ? TracedSpot(step, half, RaysFrame) : new Vector2Int(step / 2, step / 2);
+            var jit = new Vector4(se.spot.x, se.spot.y, se.prevSpot.x, se.prevSpot.y);
+            var jitOther = new Vector4(so.lightSpot.x, so.lightSpot.y, moving ? 1f : 0f, 0f);
             var camPos = new Vector4(pos.x, pos.y, pos.z, 0f);
-            var parms = new Vector4(len, Time.frameCount & 0xffff, reset ? 1f : 0f, GiConfig.RtView.Value == RtViewMode.Split ? 1f : 0f);
+            var parms = new Vector4(len, RaysFrame & 0xffff, reset ? 1f : 0f, GiConfig.RtView.Value == RtViewMode.Split ? 1f : 0f);
             // ("Reuse Ray Samples": the last frame's kept samples, its surface points and its camera are read by RTRAYS as
             // well as RTSHADE; w = 1: no last frame to take them from)
-            var reuseV = new Vector4(reuse ? 1f : 0f, Mathf.Clamp(GiConfig.RtReuseHistory.Value, 1, 32), ReuseRadius, _hasPrev ? 0f : 1f);
-            // (0.24.85) x half-rate; y "Steadier New Pixels"; z "Reuse Brightness Limit" (RTRAYS picks the same
+            var reuseV = new Vector4(reuse ? 1f : 0f, Mathf.Clamp(GiConfig.RtReuseHistory.Value, 1, 32), ReuseRadius, lightPrev ? 0f : 1f);
+            // x half-rate; y "Steadier New Pixels"; z "Reuse Brightness Limit" (RTRAYS picks the same
             // neighbours as RTSHADE, so both buffers get it)
-            // w (0.24.104) "Spread Ray Samples": the most frames a spread sample stands for - twice Reuse History (0 = off)
-            // (0.24.105) "Variance-Guided Denoising" (NVIDIA ReLAX's structure): needs the bundle's two passes; with it, the
+            // w "Spread Ray Samples": the most frames a spread sample stands for - twice Reuse History (0 = off)
+            // "Variance-Guided Denoising" (NVIDIA ReLAX's structure): needs the bundle's two passes; with it, the
             // most W a kept sample may stand for is 32 (NVIDIA: an energy increase of no more than 20 - 30 x), else 160
             bool relax = denoise && GiConfig.RtRelax.Value && !GiTest.RtOldDenoise && _passClamp >= 0 && _passAtrous >= 0;
             var fast = new Vector4(half ? 1f : 0f, 1f, Mathf.Clamp(GiConfig.RtReuseLimit.Value, 1.5f, 10f),
                                    GiConfig.RtSpread.Value && !GiTest.RtNoSpread ? 2f * Mathf.Clamp(GiConfig.RtReuseHistory.Value, 1, 32) : 0f);
-            // (0.24.109) "Keep Bounce Shadows" (the earlier denoiser's blur): its strength, and the guide's reach - the guide is
+            // "Keep Bounce Shadows" (the earlier denoiser's blur): its strength, and the guide's reach - the guide is
             // kept while the setting is on or ShadowGuide shows it
             float keep = denoise && !relax && !GiTest.RtNoShadowGuide ? Mathf.Clamp01(GiConfig.RtShadowKeep.Value) : 0f;
             var shadowG = new Vector4(keep, keep > 0f || view == RtViewMode.ShadowGuide ? Mathf.Min(1.5f, len) : 0f, 0f, 0f);
-            // (0.24.110) at objects' edges: the most frames of a neighbour's history (8 = as before), y unused (the speck cut by
-            // surface, removed in 0.24.113), the guide's tolerance from its grain
+            // at objects' edges: the most frames of a neighbour's history (8 = the bench's), y unused, the
+            // guide's tolerance from its grain
             var edge = new Vector4(!GiTest.RtEdge8 ? 1000f : 8f, 0f,
                                    !GiTest.RtGuideFrames ? 1f : 0f, 0f);
-            foreach (CommandBuffer b in early ? new[] { _cbRays, cb } : new[] { cb })
+            // "Guided Light Rays" (not for the albedo view: its rays are the camera's)
+            bool guide = lightRays && GiConfig.RtGuide.Value && !GiTest.RtUnguided && !albView && fast.w <= 0f && GuideOk && _passGuideKeep >= 0 && _passGuideAdd >= 0;
+            EyeHist ge = _eyes[_eye];
+            if (guide) EnsureGuide(ge, gw, gh);
+            else if (ge.guide[0] != null) FreeGuide(ge);
+            _cbBoth[0] = _cbRays; _cbBoth[1] = cb; _cbOne[0] = cb;
+            foreach (CommandBuffer b in early ? _cbBoth : _cbOne)
             {
                 b.SetGlobalVector(IdGrid, grid);
+                b.SetGlobalVector(IdJit, jit);
+                b.SetGlobalVector(IdJitOther, jitOther);
                 b.SetGlobalVector(IdShadowG, shadowG);
                 b.SetGlobalVector(IdEdge, edge);
                 b.SetGlobalVector(IdCamPos, camPos);
@@ -1855,7 +2320,9 @@ namespace TraceSix.Source
                 b.SetGlobalVector(IdReuse, reuseV);
                 b.SetGlobalVector(IdFast, fast);
                 b.SetGlobalFloat(IdWMax, relax ? 32f : 160f);
-                b.SetGlobalFloat(IdGuide, GiConfig.RtGuide.Value && !GiTest.RtUnguided ? 0.5f : 0f);   // (0.24.106: half the rays still cosine)
+                b.SetGlobalFloat(IdGlassOn, glassBands ? 1f : 0f);
+                b.SetGlobalFloat(IdGuide, guide ? 1f : 0f);
+                if (guide) b.SetGlobalTexture(IdGuideMap, ge.guide[prev]);
                 b.SetGlobalFloat(IdDebug, view == RtViewMode.AlbedoVsGame ? 2f : albView ? 1f : 0f);
                 b.SetGlobalVector(IdPrevUV, _prevUV);
                 b.SetGlobalMatrix(IdPrevW2V, _prevW2V);
@@ -1873,8 +2340,11 @@ namespace TraceSix.Source
             cb.SetGlobalVector(IdPrevUV, _prevUV);
             cb.SetGlobalMatrix(IdPrevW2V, _prevW2V);
             // the rays, and the trace started
-            rc.SetRenderTarget(new RenderTargetIdentifier[] { _rayO, _rayD, _rayV }, _rayO);
-            rc.DrawProcedural(Matrix4x4.identity, _mat, _passRays, MeshTopology.Triangles, 3);
+            if (lightRays)
+            {
+                rc.SetRenderTarget(GiMrt.Of(_rayO, _rayD, _rayV), _rayO);
+                rc.DrawProcedural(Matrix4x4.identity, _mat, _passRays, MeshTopology.Triangles, 3);
+            }
             if (open != null)
             {
                 rc.SetRenderTarget(open);   // which cells hold light: those the picture reads
@@ -1882,33 +2352,34 @@ namespace TraceSix.Source
             }
             if (rtAo)
             {
-                rc.SetRenderTarget(new RenderTargetIdentifier[] { _aoO, _aoN }, _aoO);   // the AO rays, one per picture pixel
+                rc.SetRenderTarget(GiMrt.Of(_aoO, _aoN), _aoO);   // the AO rays, one per picture pixel
                 rc.DrawProcedural(Matrix4x4.identity, _mat, _passAoRays, MeshTopology.Triangles, 3);
             }
             if (sunOn)
             {
                 rc.SetGlobalVector(IdSunP, sunP);
-                rc.SetGlobalFloat(IdSunSkipAway, GiConfig.RtSunSkipAway.Value || GiTest.RtSunSkip ? 1f : 0f);   // (0.24.140)
+                rc.SetGlobalFloat(IdSunSkipAway, GiTest.SunSkip);
                 rc.SetRenderTarget(_sunO);                                                 // the sun's rays, one per 2 x 2
                 rc.DrawProcedural(Matrix4x4.identity, _mat, _passSunRays, MeshTopology.Triangles, 3);
+                if (!Scope) GiCloth.SunRays(rc, pos);
             }
             if (lampOn)
             {
                 int lw = _lampO.width / 2, lh = _lampO.height;
                 rc.SetGlobalVector(IdSunP, sunP);
-                rc.SetRenderTarget(_lampO);                                                // (0.24.115) the lamps' shadow rays, the same pixel of each 2 x 2
-                rc.SetViewport(new Rect(0f, 0f, lw, lh));                                 // (0.24.154: its left half)
+                rc.SetRenderTarget(_lampO);                                                // the lamps' shadow rays, the same pixel of each 2 x 2
+                rc.SetViewport(new Rect(0f, 0f, lw, lh));                                 // (its left half)
                 rc.DrawProcedural(Matrix4x4.identity, _mat, _passLampRays, MeshTopology.Triangles, 3);
                 if (lampRes)
                 {
-                    // (0.24.154) ReSTIR DI: each traced pixel's reservoir (fresh + last frame's round where it was), then the three
+                    // ReSTIR DI: each traced pixel's reservoir (fresh + last frame's round where it was), then the three
                     // lamps it chose into the right half for the kernel
                     rc.SetGlobalFloat(IdLampTotal, lamps);
                     rc.SetGlobalFloatArray(IdLampRemap, GiLamps.Remap);
                     rc.SetGlobalVector(IdLampResP, new Vector4(_hadLampRes && _hasPrev ? 1f : 0f, _lampResP.x, _lampResP.y, 0f));
                     rc.SetGlobalVector(IdSunGrid, new Vector4(lw, lh, 0f, 0f));
                     rc.SetGlobalTexture(IdLampResHist, _lampResHist[_lampResIdx]);
-                    rc.SetRenderTarget(new RenderTargetIdentifier[] { _lampResCur, _lampInfo }, _lampResCur);
+                    rc.SetRenderTarget(GiMrt.Of(_lampResCur, _lampInfo), _lampResCur);
                     rc.DrawProcedural(Matrix4x4.identity, _mat, _passLampRis, MeshTopology.Triangles, 3);
                     rc.SetGlobalTexture(IdLampResCur, _lampResCur);
                     rc.SetGlobalTexture(IdLampInfo, _lampInfo);
@@ -1917,14 +2388,25 @@ namespace TraceSix.Source
                     rc.DrawProcedural(Matrix4x4.identity, _mat, _passLampSel, MeshTopology.Triangles, 3);
                 }
             }
+            // the reflection rays handed over are ours with the game glass's: ReflectSix's copied into the top rows, the
+            // glass's placed under them
+            if (refl && _reflRowsO != null)
+            {
+                if (ssr)
+                {
+                    rc.CopyTexture(reflO, 0, 0, 0, 0, reflO.width, reflO.height, _reflRowsO, 0, 0, 0, 0);
+                    rc.CopyTexture(reflD, 0, 0, 0, 0, reflD.width, reflD.height, _reflRowsD, 0, 0, 0, 0);
+                }
+                GiRtGameGlassRefl.Place(rc, _reflRowsO, _reflRowsD, _reflTop, pos, w, h);
+            }
             rc.SetRenderTarget(_raw);   // (the ray textures unbound before the native side copies them)
-            if (!GiTest.RtNoTrace) rc.IssuePluginEvent(GiRt.Func, 16 + slot);
-            // (0.24.156) the lamps' shadow share made now, before the game lights the frame: the sun's and the lamps' rays (one
+            // "Trace Non-Static Objects": this frame's characters, packed and handed over before the trace
+            if (!GiTest.RtNoTrace && !Scope) GiRtDynamic.Record(rc, pos);
+            if (!GiTest.RtNoTrace) rc.IssuePluginEvent(GiRt.Func, (Scope ? GiRt.ScopeLightIssue : 16) + slot);
+            // the lamps' shadow share made now, before the game lights the frame: the sun's and the lamps' rays (one
             // list, signalled before the light rays') collected here - D3D11 waits for them - so every lamp the game draws gets
-            // THIS frame's. To 0.24.155 it was made after the lighting for the next frame, read where each point was then, and
-            // what was not on screen then got no shadow: a strip along the edge on every turn ("the shadow doesn't keep up with
-            // my camera"). Made at the sun's mask first (0.24.156 test): no change in game - Unity draws the lamps before the
-            // sun's mask (INFERRED from that). The sun's own collect at its mask then finds its rays already in.
+            // THIS frame's. (Made after the lighting for the next frame, what was not on screen then has no shadow: a strip along
+            // the edge on every turn. Made at the sun's mask it is too late: Unity seems to draw the lamps before that.) The sun's own collect at its mask then finds its rays already in.
             _lampEarly = false;
             if (lampOn && early && !GiTest.RtNoTrace)
             {
@@ -1934,9 +2416,9 @@ namespace TraceSix.Source
             }
             if (early) rc.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);   // (the camera's own target again for the game's lighting, as AOSix leaves it)
             // ... and collected: D3D11 waits for it here
-            if (!GiTest.RtNoTrace) cb.IssuePluginEvent(GiRt.Func, 20 + slot);
-            // (0.24.115) "Ray-Traced Direct Lamp Shadows": the lamps' picks into the share of the lamps' light that gets through, per
-            // pixel (LampShare) - made before the lighting with the rays (above, 0.24.156), else (SixBench's "traced after
+            if (!GiTest.RtNoTrace) cb.IssuePluginEvent(GiRt.Func, (Scope ? GiRt.ScopeLightCollect : 20) + slot);
+            // "Ray-Traced Direct Lamp Shadows": the lamps' picks into the share of the lamps' light that gets through, per
+            // pixel (LampShare) - made before the lighting with the rays (above), else (SixBench's "traced after
             // lighting") here, after the lighting, for the next frame's light pass
             if (lampOn)
             {
@@ -1952,144 +2434,158 @@ namespace TraceSix.Source
             }
             _lampEarly = false;
             _hadLamp = lampOn;
-            // their ends lit; this frame's surface points and facings
-            cb.SetGlobalTexture(IdRayO, _rayO);
-            cb.SetGlobalTexture(IdRayD, _rayD);
-            cb.SetGlobalTexture(IdHit, _hit);
-            cb.SetGlobalTexture(IdBounce, _bounce);
-            cb.SetGlobalTexture(IdPick, _pick);
-            cb.SetGlobalTexture(IdPick2, _pick2);
-            cb.SetGlobalTexture(IdCell, _cell);
-            cb.SetGlobalTexture(IdAlb, _alb);
-            cb.SetGlobalVector(IdOpt, new Vector4(lampShadows ? 1f : 0f, bounce ? 1f : 0f, len, 0f));
-            bool instant = GiConfig.RtInstantSwitch.Value;
-            cb.SetGlobalVectorArray(IdSwitch, GiLamps.SwitchesNow(instant));
-            cb.SetGlobalVector(IdSwitchP, new Vector4(instant ? 1f : 0f, SwitchChange, SwitchKeep, SwitchM));
-            cb.SetRenderTarget(new RenderTargetIdentifier[] { _raw, _geoP[_cur], _geoN[_cur], _resA[_cur], _resB[_cur], _resC[_cur], _resD[_cur], _resE[_cur] }, _raw);
-            if (!GiTest.RtNoShade) cb.DrawProcedural(Matrix4x4.identity, _mat, _passShade, MeshTopology.Triangles, 3);
-            cb.SetGlobalTexture(IdRaw, _raw);
-            cb.SetGlobalTexture(IdGeoP, _geoP[_cur]);
-            cb.SetGlobalTexture(IdGeoN, _geoN[_cur]);
-            // (0.24.157) the light the picture takes, as the denoiser leaves it, and its variance (ReLAX's only)
-            RenderTexture lightTex = _raw, stereoVar = null;
+            // their ends lit, denoised and blended between the eyes - only when the light rays ran
             bool stab = false;
-            if (denoise)
+            if (lightRays)
             {
-                // carried over from the frames before
-                cb.SetGlobalTexture(IdGeoPPrev, _geoP[prev]);
-                cb.SetGlobalTexture(IdGeoNPrev, _geoN[prev]);
-                cb.SetGlobalTexture(IdHist, _accum[prev]);
-                cb.SetGlobalTexture(IdFastHist, _fast[prev]);
-                cb.SetGlobalTexture(IdMomHist, _mom[prev]);
-                cb.SetGlobalVector(IdRelax, new Vector4(relax ? 1f : 0f, 6f, 2f, 2f));   // (ReLAX's defaults: 6 fast frames, 2 sigma, phi 2)
-                cb.SetGlobalVector(IdVoxNew, new Vector4(GiConfig.RtVoxNew.Value, 0f, 0f, 0f));
-                // (1.0.0) "Pre-Blur", NVIDIA ReBLUR's pre-pass (RTPREBLUR): this frame's light blurred along its surfaces before
-                // the temporal pass takes it in - RTTEMPORAL then reads it as the frame's light, its 3 x 3 too
-                if (GiConfig.RtPreBlur.Value && _passPre >= 0)
+                // their ends lit; this frame's surface points and facings
+                cb.SetGlobalTexture(IdRayO, _rayO);
+                cb.SetGlobalTexture(IdRayD, _rayD);
+                cb.SetGlobalTexture(IdHit, _hit);
+                cb.SetGlobalTexture(IdBounce, _bounce);
+                cb.SetGlobalTexture(IdPick, _pick);
+                cb.SetGlobalTexture(IdPick2, _pick2);
+                cb.SetGlobalTexture(IdCell, _cell);
+                cb.SetGlobalTexture(IdAlb, _alb);
+                cb.SetGlobalVector(IdOpt, new Vector4(lampShadows ? 1f : 0f, bounce ? 1f : 0f, len, 0f));
+                bool instant = GiConfig.RtInstantSwitch.Value;
+                cb.SetGlobalVectorArray(IdSwitch, GiLamps.SwitchesNow(instant));
+                cb.SetGlobalVector(IdSwitchP, new Vector4(instant ? 1f : 0f, SwitchChange, SwitchKeep, SwitchM));
+                cb.SetRenderTarget(GiMrt.Of(_raw, _geoP[_cur], _geoN[_cur], _resA[_cur], _resB[_cur], _resC[_cur], _resD[_cur], _resE[_cur]), _raw);
+                if (!GiTest.RtNoShade) cb.DrawProcedural(Matrix4x4.identity, _mat, _passShade, MeshTopology.Triangles, 3);
+                cb.SetGlobalTexture(IdRaw, _raw);
+                cb.SetGlobalTexture(IdGeoP, _geoP[_cur]);
+                cb.SetGlobalTexture(IdGeoN, _geoN[_cur]);
+                if (guide)
                 {
-                    cb.SetRenderTarget(_pre);
-                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passPre, MeshTopology.Triangles, 3);
-                    cb.SetGlobalTexture(IdRaw, _pre);
+                    // the map of where the light comes from: last frame's carried over, this frame's rays added
+                    cb.SetGlobalTexture(IdGuideRays, _resD[_cur]);
+                    cb.SetRenderTarget(ge.guide[_cur]);
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passGuideKeep, MeshTopology.Triangles, 3);
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passGuideAdd, MeshTopology.Points, gw * gh);
                 }
-                if (relax)
+                // the light the picture takes, as the denoiser leaves it, and its variance (ReLAX's only)
+                RenderTexture lightTex = _raw, stereoVar = null;
+                if (denoise)
                 {
-                    // (0.24.105) ReLAX: the temporal pass (long + fast history, moments), the long one held to the fast one's colour
-                    // box (+ history fix, variance) - which is what next frame takes over - then the a-trous filter, 5 runs
-                    cb.SetRenderTarget(new RenderTargetIdentifier[] { _tmpLight, _hitD, _fast[_cur], _mom[_cur] }, _tmpLight);
-                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passTemporal, MeshTopology.Triangles, 3);
-                    cb.SetGlobalTexture(IdHitD, _hitD);
-                    cb.SetGlobalTexture(IdSrc, _tmpLight);
-                    cb.SetGlobalTexture(IdFastCur, _fast[_cur]);
-                    cb.SetGlobalTexture(IdMomCur, _mom[_cur]);
-                    cb.SetRenderTarget(new RenderTargetIdentifier[] { _accum[_cur], _var[0] }, _accum[_cur]);
-                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passClamp, MeshTopology.Triangles, 3);
-                    RenderTexture inL = _accum[_cur], inV = _var[0];
-                    for (int it = 0; it < 5; it++)
+                    // carried over from the frames before
+                    cb.SetGlobalTexture(IdGeoPPrev, _geoP[prev]);
+                    cb.SetGlobalTexture(IdGeoNPrev, _geoN[prev]);
+                    cb.SetGlobalTexture(IdHist, _accum[prev]);
+                    cb.SetGlobalTexture(IdFastHist, _fast[prev]);
+                    cb.SetGlobalTexture(IdMomHist, _mom[prev]);
+                    cb.SetGlobalVector(IdRelax, new Vector4(relax ? 1f : 0f, 6f, 2f, 2f));   // (ReLAX's defaults: 6 fast frames, 2 sigma, phi 2)
+                    cb.SetGlobalVector(IdVoxNew, new Vector4(Scope ? Mathf.Max(GiConfig.RtVoxNew.Value, ScopeVoxNew) : GiConfig.RtVoxNew.Value, 0f, 0f, 0f));
+                    // "Pre-Blur", NVIDIA ReBLUR's pre-pass (RTPREBLUR): this frame's light blurred along its surfaces before
+                    // the temporal pass takes it in - RTTEMPORAL then reads it as the frame's light, its 3 x 3 too
+                    if (GiConfig.RtPreBlur.Value && _passPre >= 0)
                     {
-                        RenderTexture outL = (it & 1) == 0 ? _blur : _final, outV = (it & 1) == 0 ? _var[1] : _var[0];
-                        cb.SetGlobalTexture(IdSrc, inL);
-                        cb.SetGlobalTexture(IdVar, inV);
-                        cb.SetGlobalVector(IdAtrous, new Vector4(1 << it, it, 0f, 0f));
-                        cb.SetRenderTarget(new RenderTargetIdentifier[] { outL, outV }, outL);
-                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passAtrous, MeshTopology.Triangles, 3);
-                        inL = outL;
-                        inV = outV;
+                        cb.SetRenderTarget(_pre);
+                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passPre, MeshTopology.Triangles, 3);
+                        cb.SetGlobalTexture(IdRaw, _pre);
                     }
-                    cb.SetGlobalTexture(IdLight, inL);
-                    lightTex = inL;
-                    stereoVar = inV;
+                    if (relax)
+                    {
+                        // ReLAX: the temporal pass (long + fast history, moments), the long one held to the fast one's colour
+                        // box (+ history fix, variance) - which is what next frame takes over - then the a-trous filter, 5 runs
+                        cb.SetRenderTarget(GiMrt.Of(_tmpLight, _hitD, _fast[_cur], _mom[_cur]), _tmpLight);
+                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passTemporal, MeshTopology.Triangles, 3);
+                        cb.SetGlobalTexture(IdHitD, _hitD);
+                        cb.SetGlobalTexture(IdSrc, _tmpLight);
+                        cb.SetGlobalTexture(IdFastCur, _fast[_cur]);
+                        cb.SetGlobalTexture(IdMomCur, _mom[_cur]);
+                        cb.SetRenderTarget(GiMrt.Of(_accum[_cur], _var[0]), _accum[_cur]);
+                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passClamp, MeshTopology.Triangles, 3);
+                        RenderTexture inL = _accum[_cur], inV = _var[0];
+                        for (int it = 0; it < 5; it++)
+                        {
+                            RenderTexture outL = (it & 1) == 0 ? _blur : _final, outV = (it & 1) == 0 ? _var[1] : _var[0];
+                            cb.SetGlobalTexture(IdSrc, inL);
+                            cb.SetGlobalTexture(IdVar, inV);
+                            cb.SetGlobalVector(IdAtrous, new Vector4(1 << it, it, 0f, 0f));
+                            cb.SetRenderTarget(GiMrt.Of(outL, outV), outL);
+                            cb.DrawProcedural(Matrix4x4.identity, _mat, _passAtrous, MeshTopology.Triangles, 3);
+                            inL = outL;
+                            inV = outV;
+                        }
+                        cb.SetGlobalTexture(IdLight, inL);
+                        lightTex = inL;
+                        stereoVar = inV;
+                    }
+                    else
+                    {
+                        cb.SetRenderTarget(GiMrt.Of(_accum[_cur], _hitD, _fast[_cur], _mom[_cur]), _accum[_cur]);
+                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passTemporal, MeshTopology.Triangles, 3);
+                        cb.SetGlobalTexture(IdHitD, _hitD);
+                        cb.SetGlobalTexture(IdMomCur, _mom[_cur]);   // the bounce-shadow guide (z), for RTBLUR and ShadowGuide
+                        cb.SetGlobalTexture(IdFastCur, _fast[_cur]);   // its a = the real frames, RTBLUR's history fix
+                        // blurred along its surface, twice
+                        cb.SetGlobalTexture(IdSrc, _accum[_cur]);
+                        cb.SetGlobalVector(IdBlur, new Vector4(1f, 0f, 0f, 0f));
+                        cb.SetRenderTarget(_blur);
+                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passBlur, MeshTopology.Triangles, 3);
+                        cb.SetGlobalTexture(IdSrc, _blur);
+                        cb.SetGlobalVector(IdBlur, new Vector4(0.5f, 1f, 0f, 0f));
+                        cb.SetRenderTarget(_final);
+                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passBlur, MeshTopology.Triangles, 3);
+                        cb.SetGlobalTexture(IdLight, _final);
+                        lightTex = _final;
+                    }
+                    // "Stabilize Output", ReBLUR's temporal stabilization (RTSTABILIZE): the denoised light averaged over the
+                    // frames before in a history of its own, held to within the grain of this frame's - for the picture only
+                    stab = GiConfig.RtStabilize.Value && _passStab >= 0;
+                    if (stab)
+                    {
+                        cb.SetGlobalTexture(IdSrc, lightTex);
+                        cb.SetGlobalTexture(IdStabRef, _accum[_cur]);
+                        cb.SetGlobalTexture(IdStabHist, _stab[prev]);
+                        cb.SetGlobalVector(IdStab, new Vector4(StabFrames, StabBox, !reset && _wasStab ? 1f : 0f, StabFloor));
+                        cb.SetRenderTarget(_stab[_cur]);
+                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passStab, MeshTopology.Triangles, 3);
+                        cb.SetGlobalTexture(IdLight, _stab[_cur]);
+                        lightTex = _stab[_cur];
+                    }
                 }
-                else
+                else cb.SetGlobalTexture(IdLight, _raw);
+                // "Stereo Blend In VR": Philippi, Frisvad & Jensen 2023 (EGSR) - this eye's denoised light blended with the
+                // other eye's, reprojected, by their Eq. 4 (RTSTEREO), after the denoiser and for display only (the history stays
+                // this eye's own). The left eye is drawn first: it takes the right eye's light of the frame before, the right eye
+                // the left's of this frame; what changed in between counts as a difference, which the weight turns down by itself.
+                if (stereo)
                 {
-                    cb.SetRenderTarget(new RenderTargetIdentifier[] { _accum[_cur], _hitD, _fast[_cur], _mom[_cur] }, _accum[_cur]);
-                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passTemporal, MeshTopology.Triangles, 3);
-                    cb.SetGlobalTexture(IdHitD, _hitD);
-                    cb.SetGlobalTexture(IdMomCur, _mom[_cur]);   // (0.24.109) the bounce-shadow guide (z), for RTBLUR and ShadowGuide
-                    cb.SetGlobalTexture(IdFastCur, _fast[_cur]);   // (1.0.0) its a = the real frames, RTBLUR's history fix
-                    // blurred along its surface, twice
-                    cb.SetGlobalTexture(IdSrc, _accum[_cur]);
-                    cb.SetGlobalVector(IdBlur, new Vector4(1f, 0f, 0f, 0f));
-                    cb.SetRenderTarget(_blur);
-                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passBlur, MeshTopology.Triangles, 3);
-                    cb.SetGlobalTexture(IdSrc, _blur);
-                    cb.SetGlobalVector(IdBlur, new Vector4(0.5f, 1f, 0f, 0f));
-                    cb.SetRenderTarget(_final);
-                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passBlur, MeshTopology.Triangles, 3);
-                    cb.SetGlobalTexture(IdLight, _final);
-                    lightTex = _final;
-                }
-                // (1.0.0) "Stabilize Output", ReBLUR's temporal stabilization (RTSTABILIZE): the denoised light averaged over the
-                // frames before in a history of its own, held to within the grain of this frame's - for the picture only
-                stab = GiConfig.RtStabilize.Value && _passStab >= 0;
-                if (stab)
-                {
-                    cb.SetGlobalTexture(IdSrc, lightTex);
-                    cb.SetGlobalTexture(IdStabRef, _accum[_cur]);
-                    cb.SetGlobalTexture(IdStabHist, _stab[prev]);
-                    cb.SetGlobalVector(IdStab, new Vector4(StabFrames, StabBox, !reset && _wasStab ? 1f : 0f, StabFloor));
-                    cb.SetRenderTarget(_stab[_cur]);
-                    cb.DrawProcedural(Matrix4x4.identity, _mat, _passStab, MeshTopology.Triangles, 3);
-                    cb.SetGlobalTexture(IdLight, _stab[_cur]);
-                    lightTex = _stab[_cur];
+                    EyeHist me = _eyes[_eye], other = _eyes[_eye ^ 1];
+                    bool sb = GiConfig.RtStereo.Value && !GiTest.RtNoStereo && _passStereo >= 0 && EnsureStereo(me, gw, gh);
+                    if (sb)
+                    {
+                        cb.CopyTexture(lightTex, me.light);
+                        if (Created(other.light) && other.lightGeoP != null && other.lightGeoN != null && other.lightFrame >= Time.frameCount - 1)
+                        {
+                            cb.SetGlobalTexture(IdStereoSrc, lightTex);
+                            cb.SetGlobalTexture(IdStereoVar, stereoVar != null ? stereoVar : _var[0]);
+                            cb.SetGlobalVector(IdStereo, new Vector4(stereoVar != null ? 1f : 0f, 0.5f, 0f, 0f));
+                            cb.SetGlobalTexture(IdOtherLight, other.light);
+                            cb.SetGlobalTexture(IdOtherGeoP, other.lightGeoP);
+                            cb.SetGlobalTexture(IdOtherGeoN, other.lightGeoN);
+                            cb.SetGlobalMatrix(IdOtherW2V, other.lightW2V);
+                            cb.SetGlobalVector(IdOtherUV, other.lightUV);
+                            cb.SetRenderTarget(_stereoOut);
+                            cb.DrawProcedural(Matrix4x4.identity, _mat, _passStereo, MeshTopology.Triangles, 3);
+                            cb.SetGlobalTexture(IdLight, _stereoOut);
+                        }
+                        me.lightGeoP = _geoP[_cur];
+                        me.lightGeoN = _geoN[_cur];
+                        me.lightW2V = w2v;
+                        me.lightUV = UVToView(proj);
+                        me.lightSpot = me.spot;
+                        me.lightFrame = Time.frameCount;
+                    }
+                    else me.lightFrame = -10;
                 }
             }
-            else cb.SetGlobalTexture(IdLight, _raw);
-            // (0.24.157) "Stereo Blend In VR": Philippi, Frisvad & Jensen 2023 (EGSR) - this eye's denoised light blended with the
-            // other eye's, reprojected, by their Eq. 4 (RTSTEREO), after the denoiser and for display only (the history stays
-            // this eye's own). The left eye is drawn first: it takes the right eye's light of the frame before, the right eye
-            // the left's of this frame; what changed in between counts as a difference, which the weight turns down by itself.
-            if (stereo)
-            {
-                EyeHist me = _eyes[_eye], other = _eyes[_eye ^ 1];
-                bool sb = GiConfig.RtStereo.Value && !GiTest.RtNoStereo && _passStereo >= 0 && EnsureStereo(me, gw, gh);
-                if (sb)
-                {
-                    cb.CopyTexture(lightTex, me.light);
-                    if (Created(other.light) && other.lightGeoP != null && other.lightGeoN != null && other.lightFrame >= Time.frameCount - 1)
-                    {
-                        cb.SetGlobalTexture(IdStereoSrc, lightTex);
-                        cb.SetGlobalTexture(IdStereoVar, stereoVar != null ? stereoVar : _var[0]);
-                        cb.SetGlobalVector(IdStereo, new Vector4(stereoVar != null ? 1f : 0f, 0.5f, 0f, 0f));
-                        cb.SetGlobalTexture(IdOtherLight, other.light);
-                        cb.SetGlobalTexture(IdOtherGeoP, other.lightGeoP);
-                        cb.SetGlobalTexture(IdOtherGeoN, other.lightGeoN);
-                        cb.SetGlobalMatrix(IdOtherW2V, other.lightW2V);
-                        cb.SetGlobalVector(IdOtherUV, other.lightUV);
-                        cb.SetRenderTarget(_stereoOut);
-                        cb.DrawProcedural(Matrix4x4.identity, _mat, _passStereo, MeshTopology.Triangles, 3);
-                        cb.SetGlobalTexture(IdLight, _stereoOut);
-                    }
-                    me.lightGeoP = _geoP[_cur];
-                    me.lightGeoN = _geoN[_cur];
-                    me.lightW2V = w2v;
-                    me.lightUV = UVToView(proj);
-                    me.lightFrame = Time.frameCount;
-                }
-                else me.lightFrame = -10;
-            }
+            else if (stereo) _eyes[_eye].lightFrame = -10;
             // the AO laid on it: x = none / AOSix's / ray-traced; the ray-traced one kept over frames and blurred
-            // (VR: no AOSix there - none)
-            cb.SetGlobalVector(IdAo, new Vector4(rtAo ? 2f : aoMode == RtAoMode.ScreenSpace && !stereo ? 1f : 0f, aoRadius,
+            // (VR: no AOSix there - none; the scope: AOSix's when it runs there, as the voxel light's passes take it)
+            cb.SetGlobalVector(IdAo, new Vector4(rtAo ? 2f : (Scope ? aoMode != RtAoMode.Off : aoMode == RtAoMode.ScreenSpace && !stereo) ? 1f : 0f, aoRadius,
                 rtAo && (!_hasPrev || !_hadAo) ? 1f : 0f, GiConfig.RtView.Value == RtViewMode.AmbientOcclusion ? 1f : 0f));
             if (rtAo)
             {
@@ -2108,29 +2604,53 @@ namespace TraceSix.Source
             // what ReflectSix's off-screen reflection rays show, for its world pass to read (_GiRtRefl)
             if (refl)
             {
-                cb.SetGlobalTexture(IdReflO, reflO);
-                cb.SetGlobalTexture(IdReflD, reflD);
+                cb.SetGlobalTexture(IdReflO, _reflRowsO != null ? _reflRowsO : reflO);
+                cb.SetGlobalTexture(IdReflD, _reflRowsD != null ? _reflRowsD : reflD);
                 cb.SetGlobalTexture(IdReflHit, _reflHit);
                 cb.SetGlobalTexture(IdReflPick, _reflPick);
                 cb.SetGlobalTexture(IdReflCell, _reflCell);
                 cb.SetGlobalTexture(IdReflAlb, _reflAlb);
+                // (their ends lit by the eight cells round them; 2: by those along the surface)
+                cb.SetGlobalFloat(IdReflBlend, GiTest.RtReflOneCell ? 0f : GiConfig.RtReflSmooth.Value && !GiTest.RtReflSpotty ? 2f : 1f);
                 cb.SetRenderTarget(_reflOut);
                 cb.DrawProcedural(Matrix4x4.identity, _mat, _passReflShade, MeshTopology.Triangles, 3);
                 cb.SetGlobalTexture(IdRefl, _reflOut);
+                if (_reflRowsO != null) GiRtGameGlassRefl.Publish(cb, _reflOut, _reflRowsO, _reflRowsD, _reflTop, pos, w2v, proj);
             }
+            // "Steady Edges" (RTFULLHIST): each picture pixel's light kept over frames where the traced pixels lie on its surface only
+            // some frames (edges, things thinner than Pixel Step); RTAPPLY and RTVIEW read it
+            EyeHist fe = _eyes[_eye];
+            bool full = lightRays && GiConfig.RtSteadyEdges.Value && !GiTest.RtNoSteadyEdges && _passFull >= 0 && EnsureFull(fe, w, h);
+            if (!full && fe.full[0] != null) FreeFull(fe);
+            cb.SetGlobalVector(IdFullP, new Vector4(FullFrames, full && lightPrev && fe.fullWas ? 1f : 0f, full ? 1f : 0f, denoise ? 1f : 0f));
+            if (full)
+            {
+                cb.SetGlobalTexture(IdFullHist, fe.full[prev]);
+                cb.SetGlobalTexture(IdFullHistD, fe.fullD[prev]);
+                cb.SetRenderTarget(GiMrt.Of(fe.full[_cur], fe.fullD[_cur]), fe.full[_cur]);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, _passFull, MeshTopology.Triangles, 3);
+                cb.SetGlobalTexture(IdFull, fe.full[_cur]);
+            }
+            fe.fullWas = full;
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             // into the picture, in place of the voxel light's last pass (GiCamera leaves it out: GiRt.Applying)
             if (apply && !GiTest.RtNoApply) cb.DrawProcedural(Matrix4x4.identity, _mat, _passApply, MeshTopology.Triangles, 3);
-            // (0.24.142) VR: GiCamera, which takes the game's own ambient out of the picture in flat screen, does not run there -
+            // VR: GiCamera, which takes the game's own ambient out of the picture in flat screen, does not run there -
             // so here, for this eye's render (back in OnPostRender)
             if (stereo && apply && !GiTest.RtNoApply)
             {
                 GameAmbient.Zero();
+                GiObjectLight.Begin(_cam);   // loot, bodies and hands
+                GiCloth.Begin(_cam);         // cloth the sun comes through
                 _ambientZeroed = true;
             }
-            GiRt.Applying = apply;
-            // For AOSix: these rays light the picture this frame - its AO then reaches only Radius Under Ray-Traced GI
-            if (apply) Shader.SetGlobalFloat(IdRtLitFrame, Time.frameCount);
+            if (!Scope)
+            {
+                GiRt.Applying = apply;
+                GiRt.Tracing = true;
+                // For AOSix: these rays light the picture this frame - its AO then reaches only Radius Under Ray-Traced GI
+                if (apply) Shader.SetGlobalFloat(IdRtLitFrame, Time.frameCount);
+            }
 
             // the view, where this mod's other debug views go
             if (_cbLate == null) _cbLate = new CommandBuffer { name = "TraceSix RT View" };
@@ -2138,20 +2658,28 @@ namespace TraceSix.Source
             late.Clear();
             late.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             if (stereo) EyeGlobals(late, w, h, proj, w2v, pos);
-            // (0.24.107) the diagnostics: Sources / Guided
+            // the diagnostics: Sources / Guided
             late.SetGlobalFloat(IdViewDbg, GiConfig.RtView.Value == RtViewMode.Sources ? 1f : GiConfig.RtView.Value == RtViewMode.Guided ? 2f
                 : GiConfig.RtView.Value == RtViewMode.ShadowGuide ? 3f : GiConfig.RtView.Value == RtViewMode.History ? 4f : 0f);
-            if (GiConfig.RtView.Value != RtViewMode.Off) late.DrawProcedural(Matrix4x4.identity, _mat, _passView, MeshTopology.Triangles, 3);
+            if (view != RtViewMode.Off) late.DrawProcedural(Matrix4x4.identity, _mat, _passView, MeshTopology.Triangles, 3);
             if (!_traceOn)
             {
                 _cam.AddCommandBuffer(RaysEvt, _cbRays);
                 _cam.AddCommandBuffer(TraceEvt, _cbTrace);
                 _cam.AddCommandBuffer(LateEvt, _cbLate);
+                if (_cbGlassOff == null)
+                {
+                    _cbGlassOff = new CommandBuffer { name = "TraceSix RT Game Glass Off" };
+                    GiRtGameGlassRefl.Unpublish(_cbGlassOff);
+                }
+                _cam.AddCommandBuffer(GlassOffEvt, _cbGlassOff);
                 _traceOn = true;
                 if (!_said)
-                    Plugin.LogDetail("[TraceSix] Ray tracing: tracing from '" + _cam.name + "' (" + w + "x" + h + ", one pixel in " + step + " each way: " + gw + "x" + gh
-                        + " traced, " + rays + " ray" + (rays == 1 ? "" : "s") + " each; denoiser " + (denoise ? "on" : "off") + "; "
-                        + (apply ? "lighting the picture" : "not lighting the picture (the voxel light does)") + "; traced "
+                    Plugin.LogDetail("[TraceSix] Ray tracing: tracing from '" + _cam.name + "'" + (Scope ? " (the scope: Ray-Traced Light In Scopes)" : "") + " (" + w + "x" + h + ", "
+                        + (lightRays ? "one pixel in " + step + " each way: " + gw + "x" + gh + " traced, " + rays + " ray" + (rays == 1 ? "" : "s")
+                            + " each; denoiser " + (denoise ? "on" : "off") : "light rays' buffers " + gw + "x" + gh + ", unused") + "; "
+                        + (apply ? "lighting the picture" : lightRays ? "not lighting the picture (a debug view shows it)"
+                            : "NOT traced: RT Global Illumination is off, the voxel light lights the picture; the sun's, the lamps' and the reflections' rays still run") + "; traced "
                         + (early ? "while the game lights the frame" : "after the game's lighting") + ").");
                 _said = true;
             }
@@ -2160,6 +2688,7 @@ namespace TraceSix.Source
             _hasPrev = true;
             _wasDenoised = denoise;
             _wasStab = stab;
+            _lightRan = lightRays;
             if (stereo && !_saidVr)
             {
                 _saidVr = true;
@@ -2169,7 +2698,7 @@ namespace TraceSix.Source
             KeepEye();
         }
 
-        // (0.24.142) VR: an eye's own camera - its view and projection from the stereo getters, its position from its view
+        // VR: an eye's own camera - its view and projection from the stereo getters, its position from its view
         private void EyeCamera(Camera.StereoscopicEye eye, out Matrix4x4 proj, out Matrix4x4 w2v, out Vector3 pos)
         {
             proj = _cam.GetStereoProjectionMatrix(eye);
@@ -2177,11 +2706,12 @@ namespace TraceSix.Source
             pos = w2v.inverse.MultiplyPoint3x4(Vector3.zero);
         }
 
-        // (0.24.142) VR: what the passes read of a camera - GiCamera sets it in flat screen (Shader globals from the mono camera);
+        // VR: what the passes read of a camera - GiCamera sets it in flat screen (Shader globals from the mono camera);
         // in VR it does not run, so each eye's own values go into its buffers (as GiRtScope's)
         private static readonly int IdScreen = Shader.PropertyToID("_GiScreen"), IdUVToView = Shader.PropertyToID("_GiUVToView"),
             IdViewToWorld = Shader.PropertyToID("_GiViewToWorld"), IdGiCamPos = Shader.PropertyToID("_GiCamPos"),
-            IdFacingFit = Shader.PropertyToID("_GiFacingFit"), IdApply = Shader.PropertyToID("_GiApply"), IdSight = Shader.PropertyToID("_GiSight"),
+            IdFacingFit = Shader.PropertyToID("_GiFacingFit"), IdThinNormal = Shader.PropertyToID("_GiThinNormal"), IdApply = Shader.PropertyToID("_GiApply"), IdSight = Shader.PropertyToID("_GiSight"),
+            IdMarkWhy = Shader.PropertyToID("_GiMarkWhy"),
             IdWayOut = Shader.PropertyToID("_GiWayOut");
 
         private static void EyeGlobals(CommandBuffer b, int w, int h, Matrix4x4 proj, Matrix4x4 w2v, Vector3 pos)
@@ -2191,8 +2721,10 @@ namespace TraceSix.Source
             b.SetGlobalMatrix(IdViewToWorld, w2v.inverse);
             b.SetGlobalVector(IdGiCamPos, new Vector4(pos.x, pos.y, pos.z, 0f));
             b.SetGlobalFloat(IdFacingFit, !GiTest.NearerFacing ? 1f : 0f);
+            b.SetGlobalFloat(IdThinNormal, GiConfig.ThinNormal.Value ? 1f : 0f);
             b.SetGlobalVector(IdApply, new Vector4(1f, GiConfig.Strength.Value, 0f, 0f));
-            b.SetGlobalFloat(IdSight, 1f);
+            b.SetGlobalFloat(IdSight, GiTest.NoSight ? 0f : 1f);
+            b.SetGlobalFloat(IdMarkWhy, GiTest.ShowMarkWhy ? 1f : 0f);
             b.SetGlobalFloat(IdWayOut, 1f);
         }
     }

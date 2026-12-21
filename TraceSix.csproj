@@ -6,14 +6,15 @@
     <AssemblyName>TraceSix</AssemblyName>
     <Nullable>disable</Nullable>
     <Authors>matsix</Authors>
-    <AssemblyVersion>1.1.0</AssemblyVersion>
+    <Copyright>Copyright (C) 2026 matsix. Licensed under the GNU GPL v3.</Copyright>
+    <AssemblyVersion>1.2.0</AssemblyVersion>
     <FileVersion>$(AssemblyVersion)</FileVersion>
     <Version>$(AssemblyVersion)</Version>
     <Configurations>Debug;Release</Configurations>
     <LangVersion>latest</LangVersion>
     <Deterministic>true</Deterministic>
     <!-- Also marks the assembly SkipVerification: Mono then lets it read the game's private members through the
-         publicized reference (without it: FieldAccessException at runtime, 0.24.158's every-frame errors). -->
+         publicized reference (without it: FieldAccessException at runtime). -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 

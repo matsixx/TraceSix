@@ -1,3 +1,11 @@
+// TraceSix - global illumination for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System.Collections.Generic;
 using EFT.Weather;
 using Unity.Collections;
@@ -399,7 +407,7 @@ namespace TraceSix.Source
         }
 
         // AmbientLight.SetSH's packing (linear in the SH, so a bounce packs into what it adds to each vector); C's w left 0.
-        private static void Pack(SphericalHarmonicsL2 sh, Vector4[] packed)
+        internal static void Pack(SphericalHarmonicsL2 sh, Vector4[] packed)
         {
             for (int channel = 0; channel < 3; channel++)
             {

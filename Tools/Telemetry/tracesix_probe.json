@@ -1,0 +1,30 @@
+{
+  "name": "tracesix_frame",
+  "duration_sec": 5.0,
+  "capture_callers": false,
+  "max_stack_walks": 4000,
+  "targets": [
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiRaid", "method": "Update", "label": "GiRaid.Update (all of the per-frame C#)" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiStartup", "method": "Frame", "label": "GiStartup.Frame" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GameAmbient", "method": "Sync", "label": "GameAmbient.Sync" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiRt", "method": "Tick", "label": "GiRt.Tick" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiLightPass", "method": "Tick", "label": "GiLightPass.Tick (lamps handed to the rays)" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiGlass", "method": "Tick", "label": "GiGlass.Tick" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiSunWorld", "method": "Tick", "label": "GiSunWorld.Tick" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiRtDynamic", "method": "Tick", "label": "GiRtDynamic.Tick (characters)" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiSpotAim", "method": "Tick", "label": "GiSpotAim.Tick" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.VoxelScene", "method": "Tick", "label": "VoxelScene.Tick" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiLamps", "method": "Tick", "label": "GiLamps.Tick" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiProbes", "method": "Tick", "label": "GiProbes.Tick" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiProbes", "method": "Redo", "label": "GiProbes.Redo (cell update)" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiCamera", "method": "OnPreRender", "label": "GiCamera.OnPreRender (light pass set-up)" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiCamera", "method": "OnPostRender", "label": "GiCamera.OnPostRender" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiRtCamera", "method": "OnPreCull", "label": "GiRtCamera.OnPreCull (RT buffers)" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiRtCamera", "method": "OnPreRender", "label": "GiRtCamera.OnPreRender" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiRtCamera", "method": "OnPostRender", "label": "GiRtCamera.OnPostRender" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiGlassCamera", "method": "OnPreRender", "label": "GiGlassCamera.OnPreRender" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiGlassCamera", "method": "OnPostRender", "label": "GiGlassCamera.OnPostRender" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiRtScope", "method": "OnPreCull", "label": "GiRtScope.OnPreCull (scope sun rays)" },
+    { "assembly": "TraceSix", "type": "TraceSix.Source.GiDebugView", "method": "OnPreRender", "label": "GiDebugView.OnPreRender" }
+  ]
+}

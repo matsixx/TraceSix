@@ -1,3 +1,11 @@
+// TraceSix - global illumination for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -7,7 +15,7 @@ using UnityEngine.Rendering;
 
 namespace TraceSix.Source
 {
-    // (0.24.103) "Log Character Meshes": the facts the characters-in-the-ray-tracing work stands on, measured in the game
+    // "Log Character Meshes": the facts the characters-in-the-ray-tracing work stands on, measured in the game
     // before it is built. Your character's renderers (what is drawn, what only casts a shadow, skinned or rigid, whether
     // the gun is under the player), and for a few of its skinned meshes Unity's skinned vertex buffer
     // (SkinnedMeshRenderer.GetVertexBuffer): its size and layout, and which space its positions are in - its first

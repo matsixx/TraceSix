@@ -1,0 +1,65 @@
+{
+  "name": "tracesix_ab",
+  "settle_sec": 5.0,
+  "measure_sec": 3.0,
+  "interleave_baselines": true,
+  "freeze_cam": true,
+  "lock_weather": true,
+  "enable_player_loop": true,
+  "phases": [
+    {
+      "name": "RtSunShadows_Off",
+      "settle_sec": 4.0,
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Ray-Traced Sun Shadows", "value": false } ]
+    },
+    {
+      "name": "RtLampShadows_Off",
+      "settle_sec": 4.0,
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Ray-Traced Direct Lamp Shadows", "value": false } ]
+    },
+    {
+      "name": "TraceCharacters_Off",
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Trace Characters", "value": false } ]
+    },
+    {
+      "name": "SwayingTrees_Off",
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Trace Swaying Trees", "value": false } ]
+    },
+    {
+      "name": "RtTextures_Off",
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Ray-Traced Textures", "value": false } ]
+    },
+    {
+      "name": "SecondBounce_Off",
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Traced Second Bounce", "value": false } ]
+    },
+    {
+      "name": "HalfRate_Off",
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Half-Rate Tracing", "value": false } ]
+    },
+    {
+      "name": "RaysPerPixel_2",
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Rays Per Pixel", "value": 2 } ]
+    },
+    {
+      "name": "PixelStep_1",
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Pixel Step", "value": 1 } ]
+    },
+    {
+      "name": "AO_RayTraced",
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Ambient Occlusion", "value": "RayTraced" } ]
+    },
+    {
+      "name": "RayTracing_Off",
+      "settle_sec": 8.0,
+      "measure_sec": 4.0,
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:3. Ray Tracing:Ray Tracing", "value": false } ]
+    },
+    {
+      "name": "TraceSix_Off",
+      "settle_sec": 8.0,
+      "measure_sec": 4.0,
+      "mutations": [ { "target": "bepinex:com.matsix.tracesix:1. General:Enabled", "value": false } ]
+    }
+  ]
+}

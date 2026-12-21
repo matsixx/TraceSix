@@ -1,3 +1,11 @@
+// TraceSix - global illumination for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System.IO;
 using UnityEngine;
 
@@ -8,12 +16,16 @@ namespace TraceSix.Source
     internal static class GiAssets
     {
         private static bool _tried;
-        public static bool LightVis;   // (0.24.115) the copy of the light pass can lay the ray-traced lamp shadows in (its V2)
-        public static bool LampRestir; // (0.24.154) the probe shader has the ReSTIR DI lamp choice (RTLAMPRIS / RTLAMPSEL / RTLAMPRESFIN; marker _GISixLampReSTIR)
-        public static bool LampTop3;   // (0.24.153) the probe shader reads two exact lamps + one of the rest per lamp shadow ray (RTLAMPTEMPORAL; marker _GISixLampSplit)
-        public static bool Glow;       // (0.24.155) the probe shader adds glowing surfaces' light (the voxels' and the ray-traced hits'; marker _GISixGlow)
-        public static Shader Glass;    // (0.24.117) TraceSix's glass (GiGlass)
-        public static Shader Voxelize, Debug, Probes, Light;   // Light: (0.24.114) the copy of the game's light pass (GiLightPass)
+        public static bool LightVis;   // the copy of the light pass can lay the ray-traced lamp shadows in (its V2)
+        public static bool LampRestir; // the probe shader has the ReSTIR DI lamp choice (RTLAMPRIS / RTLAMPSEL / RTLAMPRESFIN; marker _GISixLampReSTIR)
+        public static bool LampTop3;   // the probe shader reads two exact lamps + one of the rest per lamp shadow ray (RTLAMPTEMPORAL; marker _GISixLampSplit)
+        public static bool Glow;       // the probe shader adds glowing surfaces' light (the voxels' and the ray-traced hits'; marker _GISixGlow)
+        public static Shader Glass;    // TraceSix's glass (GiGlass)
+        public static Shader Lens;     // TraceSix's scope glass for the backport's scopes (GiLens; null: an older bundle)
+        public static Shader GameGlass;   // TraceSix's shader for the game's window glass (GiGameGlassShading; null: an older bundle)
+        public static Shader Voxelize, Debug, Probes, Light;   // Light: the copy of the game's light pass (GiLightPass)
+        public static ComputeShader DynPack;   // the characters' skinned vertices into world space (GiRtDynamic; null: an older bundle)
+        public static int DynPackKernel;
 
         public static bool Load()
         {
@@ -38,19 +50,32 @@ namespace TraceSix.Source
                 else if (s.FindPropertyIndex("_GISixProbesCanary") >= 0) Probes = s;
                 else if (s.FindPropertyIndex("_GISixLightCanary") >= 0) Light = s;
                 else if (s.FindPropertyIndex("_GISixGlassCanary") >= 0) Glass = s;
+                else if (s.FindPropertyIndex("_GISixLensCanary") >= 0) Lens = s;
+                else if (s.FindPropertyIndex("_GISixGameGlassCanary") >= 0) GameGlass = s;
             }
-            // (0.24.114) optional: an older bundle has none, and only Own Light Pass waits for it
+            // optional: an older bundle has none, and only Own Light Pass waits for it
             if (Light != null && (Light.FindPropertyIndex("_GISixLightV1") < 0 || !Light.isSupported))
             {
                 Plugin.MyLog.LogWarning("[TraceSix] The tracesix bundle's copy of the light pass is " + (Light.isSupported ? "older than this DLL" : "not supported on this GPU") + ": the game's own light pass stays in use (no ray-traced direct lamp shadows).");
                 Light = null;
             }
             LightVis = Light != null && Light.FindPropertyIndex("_GISixLightV2") >= 0;
-            if (Glass != null && (Glass.FindPropertyIndex("_GISixGlassV3") < 0 || !Glass.isSupported)) Glass = null;
-            bundle.Unload(false);
-            if (Voxelize != null && Voxelize.FindPropertyIndex("_GISixVoxelV16") < 0)   // (V16, 0.24.155: the glow, its own scratch)
+            // (V7: the glass GiGlassCamera draws - its light at the pane's points, the stage switch)
+            if (Glass != null && (Glass.FindPropertyIndex("_GISixGlassV7") < 0 || !Glass.isSupported))
             {
-                Plugin.MyLog.LogError("[TraceSix] The tracesix bundle is older than this DLL (its voxel shader writes the older voxel format). Rebuild the bundle.");
+                Plugin.MyLog.LogWarning("[TraceSix] The tracesix bundle's glass is " + (Glass.isSupported ? "older than this DLL" : "not supported on this GPU") + ": See-Through Glass Windows is off.");
+                Glass = null;
+            }
+            if (Lens == null) GiLens.Unavailable("the shader bundle is older than this DLL.");
+            else if (!Lens.isSupported) { GiLens.Unavailable("its shader is not supported on this GPU."); Lens = null; }
+            if (GameGlass == null) GiGameGlassShading.Unavailable("the shader bundle is older than this DLL.");
+            else if (!GameGlass.isSupported) { GiGameGlassShading.Unavailable("its shader is not supported on this GPU."); GameGlass = null; }
+            foreach (ComputeShader c in bundle.LoadAllAssets<ComputeShader>())
+                if (c.HasKernel("GISixDynPack")) { DynPack = c; DynPackKernel = c.FindKernel("GISixDynPack"); }
+            bundle.Unload(false);
+            if (Voxelize != null && Voxelize.FindPropertyIndex("_GISixVoxelV16") < 0)   // (V16: the glow, its own scratch)
+            {
+                Plugin.MyLog.LogError("[TraceSix] The tracesix bundle is older than this DLL (its voxel shader writes the older voxel format). Reinstall the whole BepInEx/plugins/TraceSix folder.");
                 Voxelize = null;
             }
             if (Voxelize != null && !Voxelize.isSupported)
@@ -58,9 +83,9 @@ namespace TraceSix.Source
                 Plugin.MyLog.LogError("[TraceSix] The voxelize shader is not supported on this GPU.");
                 Voxelize = null;
             }
-            if (Probes != null && Probes.FindPropertyIndex("_GISixProbesV116") < 0)
+            if (Probes != null && Probes.FindPropertyIndex("_GISixProbesV152") < 0)
             {
-                Plugin.MyLog.LogError("[TraceSix] The tracesix bundle's probe shader is older than this DLL. Rebuild the bundle.");
+                Plugin.MyLog.LogError("[TraceSix] The tracesix bundle's probe shader is older than this DLL. Reinstall the whole BepInEx/plugins/TraceSix folder.");
                 Probes = null;
                 Voxelize = null;
             }
@@ -73,7 +98,7 @@ namespace TraceSix.Source
                 Probes = null;
             }
             if (Voxelize != null && Probes == null)
-                Plugin.MyLog.LogError("[TraceSix] The tracesix bundle has no probe shader (it is older than this DLL): the voxel world builds, the lighting does not change. Rebuild the bundle.");
+                Plugin.MyLog.LogError("[TraceSix] The tracesix bundle has no probe shader (it is older than this DLL): the voxel world builds, the lighting does not change. Reinstall the whole BepInEx/plugins/TraceSix folder.");
             string shaders = "[TraceSix] Shaders: voxelize=" + (Voxelize != null) + " debug=" + (Debug != null && Debug.isSupported) + " probes=" + (Probes != null) + " light pass=" + (Light != null) + " glass=" + (Glass != null);
             if (Voxelize != null && Probes != null && Light != null && Glass != null) Plugin.LogDetail(shaders);
             else Plugin.MyLog.LogInfo(shaders);

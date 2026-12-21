@@ -1,9 +1,17 @@
+// TraceSix - global illumination for Single Player Tarkov
+// Copyright (C) 2026 matsix
+//
+// This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+// License version 3 as published by the Free Software Foundation. It is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
+
 using System.Collections.Generic;
 using UnityEngine;
 
 namespace TraceSix.Source
 {
-    // (0.24.155) "Glowing Surfaces Give Light": the game's glowing materials as light sources - in the voxel world
+    // "Glowing Surfaces Give Light": the game's glowing materials as light sources - in the voxel world
     // (TraceSixVoxelize: a glow per voxel, read where a light cell's ray ends) and in the ray tracing (GiRt: a glow tile per
     // material in the atlas, read where a traced ray hits).
     //   The glow, decoded from the game's compiled deferred passes (memory: gisix-emissive-survey):
