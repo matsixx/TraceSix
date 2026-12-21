@@ -167,7 +167,7 @@ If you need frames back:
 
 - **ReflectSix:** reflection rays that leave the screen continue through TraceSix's world: through its voxels, or with ray tracing on (flatscreen), traced against the real geometry, so they show what they hit. With ReflectSix, loot, bodies, hands and guns reflect their real surroundings (Object Reflections = Auto).
 - **AOSix:** use 2.0.2 or newer: it makes room for Fine Voxel AO, an older one darkens the corners near you twice. With ray tracing lighting the picture, Ambient Occlusion = ScreenSpace lays AOSix's AO on top. AOSix's own bounce light is limited to its AO radius so near light isn't counted twice.
-- **FogSix:** with ray tracing on, its sun shafts use TraceSix's traced sun shadows (FogSix 1.0.3 or newer; with an older one the shafts come through walls).
+- **FogSix:** with ray tracing on, its sun shafts use TraceSix's traced sun shadows (FogSix 1.0.2 or newer; with an older one the shafts come through walls).
 - **CloudSix:** the sky's light follows CloudSix's sky (Sky Light From CloudSix).
 - **WTT-ContentBackport:** its scope lenses reflect the real surroundings (Real Scope Lens Reflections).
 - **SPT-VR:** supported. In VR the picture keeps the voxel light; Ray-Traced Light Cells works there too.
