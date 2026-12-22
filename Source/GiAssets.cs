@@ -26,6 +26,8 @@ namespace TraceSix.Source
         public static Shader Voxelize, Debug, Probes, Light;   // Light: the copy of the game's light pass (GiLightPass)
         public static ComputeShader DynPack;   // the characters' skinned vertices into world space (GiRtDynamic; null: an older bundle)
         public static int DynPackKernel;
+        public static ComputeShader StringsCompute;   // the string lights' light round the camera (GiStrings)
+        public static int StringsPlan, StringsLook, StringsSum, StringsClear, StringsWalls;
 
         public static bool Load()
         {
@@ -71,7 +73,15 @@ namespace TraceSix.Source
             if (GameGlass == null) GiGameGlassShading.Unavailable("the shader bundle is older than this DLL.");
             else if (!GameGlass.isSupported) { GiGameGlassShading.Unavailable("its shader is not supported on this GPU."); GameGlass = null; }
             foreach (ComputeShader c in bundle.LoadAllAssets<ComputeShader>())
+            {
                 if (c.HasKernel("GISixDynPack")) { DynPack = c; DynPackKernel = c.FindKernel("GISixDynPack"); }
+                else if (c.HasKernel("GISixStringPlan")) { StringsCompute = c; StringsPlan = c.FindKernel("GISixStringPlan"); StringsLook = c.FindKernel("GISixStringLook"); StringsSum = c.FindKernel("GISixStringSum"); StringsClear = c.FindKernel("GISixStringClear"); StringsWalls = c.FindKernel("GISixStringWalls"); }
+            }
+            if (StringsCompute == null || !StringsCompute.IsSupported(StringsPlan))
+            {
+                Plugin.MyLog.LogWarning("[TraceSix] String Lights Give Light is off: " + (StringsCompute == null ? "the shader bundle is older than this DLL." : "its shader is not supported on this GPU."));
+                StringsCompute = null;
+            }
             bundle.Unload(false);
             if (Voxelize != null && Voxelize.FindPropertyIndex("_GISixVoxelV16") < 0)   // (V16: the glow, its own scratch)
             {
@@ -83,7 +93,7 @@ namespace TraceSix.Source
                 Plugin.MyLog.LogError("[TraceSix] The voxelize shader is not supported on this GPU.");
                 Voxelize = null;
             }
-            if (Probes != null && Probes.FindPropertyIndex("_GISixProbesV152") < 0)
+            if (Probes != null && Probes.FindPropertyIndex("_GISixProbesV156") < 0)
             {
                 Plugin.MyLog.LogError("[TraceSix] The tracesix bundle's probe shader is older than this DLL. Reinstall the whole BepInEx/plugins/TraceSix folder.");
                 Probes = null;

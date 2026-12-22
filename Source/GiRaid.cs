@@ -218,9 +218,11 @@ namespace TraceSix.Source
             bool watch = GiConfig.DebugLog.Value;
             if (watch) Watch();
             _sw.Restart();
+            GiLampGroups.Tick();
             VoxelScene.Tick(_cam);
             GiLamps.Tick(_cam);
             GiProbes.Tick(_cam);
+            GiStrings.Tick(_cam);
             GiLens.DrawMap(_cam.transform.position);
             if (VoxelScene.StepLevel >= 0)
                 GiStartup.Note((VoxelScene.StepLevel >= VoxelScene.AoLevel ? "fine AO cascade " + (VoxelScene.StepLevel - VoxelScene.AoLevel) : "voxel volume " + VoxelScene.StepLevel) + (VoxelScene.StepKind == 1 ? " started" : VoxelScene.StepKind == 2 ? " drawn into" : " finished"));
@@ -315,7 +317,9 @@ namespace TraceSix.Source
             VoxelScene.Reset();
             GiProbes.Reset();
             GiLamps.Reset();
+            GiLampGroups.Reset();
             GiEmission.Reset();
+            GiHeld.Reset();
             GiGlass.Restore(true);
             GiLens.Restore();
             GiGameGlassShading.Restore(true);
@@ -362,6 +366,7 @@ namespace TraceSix.Source
             yield return null;
             sw.Restart();
             GiLamps.Collect();
+            GiLampGroups.Collect();  // what is switched on and off by the group
             GiEmission.Begin();      // the lights' places, for which glowing surfaces give light
             GiStartup.Step("the lamps", sw);
             yield return null;

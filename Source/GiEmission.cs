@@ -25,10 +25,14 @@ namespace TraceSix.Source
     //  - Standard: _EmissionMap x _EmissionColor, where _EMISSION is on.
     // Decals have an _EmissionColor too: it darkens their ambient (their light-buffer output is exp(-x)), not a glow.
     // The game draws in gamma space: these are its light buffer's own numbers, added to albedo x light as it adds them.
-    //   Which meshes. Not a lamp's own fixture: its LampController switches that glow with the lamp, and the lamp's light
-    // is the light it gives. Nor a mesh with one of the game's lights within "Glow Lamp Distance" of it: the lights that
-    // belong to a glowing surface sit on it (Streets' ceiling stripes, Labs' panels, Ground Zero's office lights: 0.0 -
-    // 0.5 m from the glowing mesh), where Factory's window slabs have the hall's lamps 1 - 3 m off (the survey).
+    //   Which surfaces. Not a lamp's own fixture: its LampController switches that glow with the lamp, and the lamp's light
+    // is the light it gives. Nor one with one of the map's lamps within GlowGap of it: the lights that belong to a glowing
+    // surface sit on it (Streets' ceiling stripes, Labs' panels, Ground Zero's office lights: 0.0 - 0.5 m from it), where
+    // Factory's window slabs have the hall's lamps 1 - 3 m off (the survey).
+    //   Judged material by material, on the triangles it is on: a building is one mesh (Ground Zero's lobby 56 x 17 x 54 m,
+    // its ceiling panels one submesh of it), and some lamp always hangs in the box round it.
+    //   A fill light (...GI) that stands alone beside a surface too dim to light its surroundings as brightly is that surface's
+    // light (GiLamps.OwnLight): it stays lit, the surface gives none.
     internal static class GiEmission
     {
         // A material's glow: up to three textures at its main texture's coordinates (the 2nd and 3rd through their own
@@ -43,10 +47,19 @@ namespace TraceSix.Source
         }
 
         private static readonly Dictionary<int, Glow> _byMat = new Dictionary<int, Glow>();
-        // every light of the map (GiLamps.Places), in cells of 2 m
+        // the map's lamps (GiLamps.Places), in cells of 2 m, and its lone fill lights
         private const float Cell = 2f;
         private static readonly Dictionary<long, List<Vector3>> _grid = new Dictionary<long, List<Vector3>>();
+        private static readonly List<GiLamps.LoneFill> _fills = new List<GiLamps.LoneFill>();
+        private const float FillGap = 2.5f, FillRange = 10f;   // a lone fill this near a surface may be its light; one of a longer range lights a room
+        private const float Small = 3f;                        // a surface no larger than this is judged by its box, not its triangles
         private static int _lights;
+        // the meshes read back from the GPU for their triangles, until the raid's meshes are all in
+        private static readonly Dictionary<Mesh, GiGlass.MeshRead> _reads = new Dictionary<Mesh, GiGlass.MeshRead>();
+        private static readonly System.Diagnostics.Stopwatch _readTime = new System.Diagnostics.Stopwatch();
+        private static int _nTriangles, _nUnread;
+        private static string _whyUnread;
+        private static readonly HashSet<int> _own = new HashSet<int>();
         private static float _gap;
         private static bool _ready;
         // for the raid's log: the largest glowing meshes taken and left out, and how many
@@ -68,7 +81,12 @@ namespace TraceSix.Source
             _grid.Clear();
             _taken.Clear();
             _left.Clear();
-            _nTaken = _nNear = _nFixture = _lights = 0;
+            _nTaken = _nNear = _nFixture = _lights = _nTriangles = _nUnread = 0;
+            _whyUnread = null;
+            _fills.Clear();
+            _own.Clear();
+            _reads.Clear();
+            _readTime.Reset();
             _ready = false;
         }
 
@@ -78,7 +96,9 @@ namespace TraceSix.Source
             Reset();
             _gap = Mathf.Max(0f, GiConfig.GlowGap.Value);
             var places = new List<Vector3>();
-            GiLamps.Places(places);
+            var lone = new List<GiLamps.LoneFill>();
+            GiLamps.Places(places, lone);
+            foreach (GiLamps.LoneFill f in lone) if (f.range <= FillRange) _fills.Add(f);
             foreach (Vector3 p in places)
             {
                 long key = Key(Mathf.FloorToInt(p.x / Cell), Mathf.FloorToInt(p.y / Cell), Mathf.FloorToInt(p.z / Cell));
@@ -91,9 +111,11 @@ namespace TraceSix.Source
 
         private static long Key(int x, int y, int z) => ((long)(x & 0x1FFFFF) << 42) | ((long)(y & 0x1FFFFF) << 21) | (long)(z & 0x1FFFFF);
 
-        // One of the map's lights within the gap of the box.
-        private static bool LightNear(Bounds b)
+        // The map's lamps within the gap of the box, into _near. False = none.
+        private static readonly List<Vector3> _near = new List<Vector3>();
+        private static bool LampsNear(Bounds b)
         {
+            _near.Clear();
             if (_gap <= 0f || _lights == 0) return false;
             Vector3 lo = b.min - Vector3.one * _gap, hi = b.max + Vector3.one * _gap;
             int x0 = Mathf.FloorToInt(lo.x / Cell), y0 = Mathf.FloorToInt(lo.y / Cell), z0 = Mathf.FloorToInt(lo.z / Cell);
@@ -101,57 +123,183 @@ namespace TraceSix.Source
             long cells = (long)(x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
             if (cells > 4096)
             {
-                // a box of a map's size: every light instead
+                // a box of a map's size: every lamp instead
                 foreach (List<Vector3> list in _grid.Values)
-                    foreach (Vector3 p in list) if (Within(b, p)) return true;
-                return false;
+                    foreach (Vector3 p in list) if (Within(b, p, _gap)) _near.Add(p);
+                return _near.Count > 0;
             }
             for (int x = x0; x <= x1; x++)
                 for (int y = y0; y <= y1; y++)
                     for (int z = z0; z <= z1; z++)
                         if (_grid.TryGetValue(Key(x, y, z), out List<Vector3> list))
-                            foreach (Vector3 p in list) if (Within(b, p)) return true;
-            return false;
+                            foreach (Vector3 p in list) if (Within(b, p, _gap)) _near.Add(p);
+            return _near.Count > 0;
         }
 
-        private static bool Within(Bounds b, Vector3 p)
-        {
-            Vector3 lo = b.min, hi = b.max;
-            float dx = Mathf.Max(0f, Mathf.Max(lo.x - p.x, p.x - hi.x));
-            float dy = Mathf.Max(0f, Mathf.Max(lo.y - p.y, p.y - hi.y));
-            float dz = Mathf.Max(0f, Mathf.Max(lo.z - p.z, p.z - hi.z));
-            return dx * dx + dy * dy + dz * dz <= _gap * _gap;
-        }
+        private static bool Within(Bounds b, Vector3 p, float gap) => b.SqrDistance(p) <= gap * gap;
 
-        // Whether a mesh's glowing materials give light (its first count materials; b = its box in the world). note: count
-        // it for the raid's log (its full-detail copy only - the simpler levels of its LOD group are the same thing).
-        public static bool Allowed(Renderer r, List<Material> mats, int count, Bounds b, bool fixture, bool note)
+        // Bit i of a mesh's glow (Allowed): its material i gives light.
+        internal static bool Bit(ulong glow, int i) => i < 64 && (glow >> i & 1UL) != 0;
+
+        // Which of a mesh's first count materials glow and give light, a bit each. note: count them for the raid's log
+        // (the full-detail copy only - the simpler levels of its LOD group are the same thing).
+        public static ulong Allowed(MeshRenderer r, Mesh mesh, List<Material> mats, int count, Matrix4x4 l2w, bool fixture, bool note)
         {
-            if (!Built || !_ready) return false;
-            Glow best = null;
-            Material bestMat = null;
-            for (int i = 0; i < count && i < mats.Count; i++)
+            ulong bits = 0;
+            if (!Built || !_ready) return bits;
+            for (int i = 0; i < count && i < mats.Count && i < 64; i++)
             {
                 Glow g = Of(mats[i]);
-                if (g != null && (best == null || g.peak > best.peak)) { best = g; bestMat = mats[i]; }
-            }
-            if (best == null) return false;
-            bool near = !fixture && LightNear(b);
-            bool ok = !fixture && !near;
-            if (note)
-            {
+                if (g == null) continue;
+                Bounds b = VoxelScene.TransformBounds(r.isPartOfStaticBatch ? mesh.bounds : mesh.GetSubMesh(i).bounds, l2w);
+                bool ok = !fixture && !LitByOthers(r, mesh, i, g, b, l2w);
+                if (ok) bits |= 1UL << i;
+                if (!note) continue;
                 Vector3 s = b.size;
-                float a = Mathf.Max(s.x * s.y, Mathf.Max(s.y * s.z, s.x * s.z));   // its largest face, about
                 var seen = new Seen
                 {
-                    score = best.peak * a,
-                    text = "'" + r.name + "' (" + bestMat.name + ", up to " + best.peak.ToString("F2") + ", " + s.x.ToString("F1") + " x " + s.y.ToString("F1")
+                    score = g.peak * Face(b),
+                    text = "'" + r.name + "' (" + mats[i].name + ", up to " + g.peak.ToString("F2") + ", " + s.x.ToString("F1") + " x " + s.y.ToString("F1")
                            + " x " + s.z.ToString("F1") + " m at " + b.center.ToString("F0") + ")"
                 };
                 if (ok) { _nTaken++; Keep(_taken, seen); }
-                else { if (fixture) _nFixture++; else _nNear++; if (!fixture) Keep(_left, seen); }
+                else if (fixture) _nFixture++;
+                else { _nNear++; Keep(_left, seen); }
             }
-            return ok;
+            return bits;
+        }
+
+        // a box's largest face, m2
+        private static float Face(Bounds b)
+        {
+            Vector3 s = b.size;
+            return Mathf.Max(s.x * s.y, Mathf.Max(s.y * s.z, s.x * s.z));
+        }
+
+        // Whether a glowing surface (submesh i, b = its box) has its light from a lamp on it or a lone fill beside it: for at least half of its area.
+        private static readonly List<GiLamps.LoneFill> _nearFills = new List<GiLamps.LoneFill>();
+        private static bool LitByOthers(MeshRenderer r, Mesh mesh, int i, Glow g, Bounds b, Matrix4x4 l2w)
+        {
+            bool lamp = LampsNear(b);
+            _nearFills.Clear();
+            foreach (GiLamps.LoneFill f in _fills) if (Within(b, f.pos, FillGap)) _nearFills.Add(f);
+            if (!lamp && _nearFills.Count == 0) return false;
+            Vector3 s = b.size;
+            if (Mathf.Max(s.x, Mathf.Max(s.y, s.z)) > Small && !r.isPartOfStaticBatch)
+            {
+                _readTime.Start();
+                try
+                {
+                    if (ByTriangles(mesh, i, g, l2w, out bool lit)) { _nTriangles++; return lit; }
+                    _nUnread++;
+                }
+                catch (System.Exception e) { _nUnread++; _whyUnread = _whyUnread ?? e.GetType().Name + ": " + e.Message; }
+                finally { _readTime.Stop(); }
+            }
+            if (lamp) return true;
+            bool own = false;
+            foreach (GiLamps.LoneFill f in _nearFills) own |= Own(f, g, Face(b));
+            return own;
+        }
+
+        // A lone fill beside area m2 of a glowing surface is its light if the surface would give a place 2 m in front of it less than the fill does.
+        private static bool Own(GiLamps.LoneFill f, Glow g, float area)
+        {
+            if (area <= 0f || g.peak * area / (4f * Mathf.PI) >= f.power) return false;
+            _own.Add(f.at);
+            GiLamps.OwnLight(f.at);
+            return true;
+        }
+
+        // The same on the surface's own triangles, piece by connected piece (a building's panels are pieces of one submesh). False = could not be read.
+        private static readonly List<int> _sub = new List<int>(), _root = new List<int>();
+        private static readonly Dictionary<Vector3Int, int> _weld = new Dictionary<Vector3Int, int>();
+        private static bool ByTriangles(Mesh mesh, int i, Glow g, Matrix4x4 l2w, out bool lit)
+        {
+            lit = false;
+            if (!_reads.TryGetValue(mesh, out GiGlass.MeshRead mr)) _reads[mesh] = mr = GiGlass.ReadMesh(mesh);
+            if (!GiGlass.SubTriangles(mesh, i, mr, _sub, ref _whyUnread)) return false;
+            int n = _sub.Count / 3;
+            if (n == 0) { _whyUnread = _whyUnread ?? "no triangles"; return false; }
+            var w = new Vector3[n * 3];
+            var at = new int[n * 3];
+            _weld.Clear();
+            _root.Clear();
+            for (int c = 0; c < n * 3; c++)
+            {
+                if (_sub[c] < 0 || _sub[c] >= mr.v.Length) { _whyUnread = _whyUnread ?? "triangles past its vertices"; return false; }
+                Vector3 p = w[c] = l2w.MultiplyPoint3x4(mr.v[_sub[c]]);
+                var key = new Vector3Int(Mathf.RoundToInt(p.x * 100f), Mathf.RoundToInt(p.y * 100f), Mathf.RoundToInt(p.z * 100f));
+                if (!_weld.TryGetValue(key, out at[c])) { _weld[key] = at[c] = _root.Count; _root.Add(_root.Count); }
+            }
+            for (int t = 0; t < n; t++)
+            {
+                int a = Root(at[t * 3]);
+                _root[Root(at[t * 3 + 1])] = a;
+                _root[Root(at[t * 3 + 2])] = a;
+            }
+            var area = new float[_root.Count];
+            float all = 0f;
+            for (int t = 0; t < n; t++)
+            {
+                float m2 = 0.5f * Vector3.Cross(w[t * 3 + 1] - w[t * 3], w[t * 3 + 2] - w[t * 3]).magnitude;
+                area[Root(at[t * 3])] += m2;
+                all += m2;
+            }
+            if (all <= 0f) { _whyUnread = _whyUnread ?? "no area"; return false; }
+            var hit = new bool[_root.Count];
+            foreach (Vector3 p in _near) Touch(p, _gap, w, at, hit);
+            foreach (GiLamps.LoneFill f in _nearFills)
+            {
+                var mine = new bool[_root.Count];
+                Touch(f.pos, FillGap, w, at, mine);
+                float m2 = 0f;
+                for (int k = 0; k < mine.Length; k++) if (mine[k] && !hit[k]) m2 += area[k];
+                if (!Own(f, g, m2)) continue;
+                for (int k = 0; k < mine.Length; k++) hit[k] |= mine[k];
+            }
+            float by = 0f;
+            for (int k = 0; k < hit.Length; k++) if (hit[k]) by += area[k];
+            lit = by >= 0.5f * all;
+            return true;
+        }
+
+        private static int Root(int i)
+        {
+            while (_root[i] != i) i = _root[i] = _root[_root[i]];
+            return i;
+        }
+
+        // Marks the pieces p is within gap of.
+        private static void Touch(Vector3 p, float gap, Vector3[] w, int[] at, bool[] hit)
+        {
+            for (int c = 0; c < w.Length; c += 3)
+            {
+                int root = Root(at[c]);
+                if (!hit[root] && SqrDistance(p, w[c], w[c + 1], w[c + 2]) <= gap * gap) hit[root] = true;
+            }
+        }
+
+        // From a point to the nearest point of a triangle, squared (Ericson, Real-Time Collision Detection, 5.1.5).
+        private static float SqrDistance(Vector3 p, Vector3 a, Vector3 b, Vector3 c)
+        {
+            Vector3 ab = b - a, ac = c - a, ap = p - a;
+            float d1 = Vector3.Dot(ab, ap), d2 = Vector3.Dot(ac, ap);
+            if (d1 <= 0f && d2 <= 0f) return ap.sqrMagnitude;
+            Vector3 bp = p - b;
+            float d3 = Vector3.Dot(ab, bp), d4 = Vector3.Dot(ac, bp);
+            if (d3 >= 0f && d4 <= d3) return bp.sqrMagnitude;
+            float vc = d1 * d4 - d3 * d2;
+            if (vc <= 0f && d1 >= 0f && d3 <= 0f) return (ap - ab * (d1 / Mathf.Max(d1 - d3, 1e-12f))).sqrMagnitude;
+            Vector3 cp = p - c;
+            float d5 = Vector3.Dot(ab, cp), d6 = Vector3.Dot(ac, cp);
+            if (d6 >= 0f && d5 <= d6) return cp.sqrMagnitude;
+            float vb = d5 * d2 - d1 * d6;
+            if (vb <= 0f && d2 >= 0f && d6 <= 0f) return (ap - ac * (d2 / Mathf.Max(d2 - d6, 1e-12f))).sqrMagnitude;
+            float va = d3 * d6 - d5 * d4;
+            if (va <= 0f && d4 - d3 >= 0f && d5 - d6 >= 0f) return (bp - (c - b) * ((d4 - d3) / Mathf.Max(d4 - d3 + (d5 - d6), 1e-12f))).sqrMagnitude;
+            float k = 1f / Mathf.Max(va + vb + vc, 1e-20f);
+            return (ap - ab * (vb * k) - ac * (vc * k)).sqrMagnitude;
         }
 
         private static void Keep(List<Seen> list, Seen s)
@@ -169,10 +317,14 @@ namespace TraceSix.Source
         {
             if (!Built) { Plugin.MyLog.LogInfo("[TraceSix] Glowing surfaces: the tracesix bundle has no glow yet (rebuild it): none give light."); return; }
             var sb = new System.Text.StringBuilder();
-            sb.Append("[TraceSix] Glowing surfaces: ").Append(_nTaken).Append(" meshes give light")
+            sb.Append("[TraceSix] Glowing surfaces: ").Append(_nTaken).Append(" surfaces give light")
               .Append(GiConfig.Glow.Value ? "" : " once Glowing Surfaces Give Light is switched on").Append("; ")
-              .Append(_nNear).Append(" are left out, one of the game's ").Append(_lights).Append(" lights within ").Append(_gap.ToString("F2"))
-              .Append(" m of them (taken to be lit by it); ").Append(_nFixture).Append(" are lamp fixtures (their lamps are their light).");
+              .Append(_nNear).Append(" are left out, one of the game's ").Append(_lights).Append(" lamps within ").Append(_gap.ToString("F2"))
+              .Append(" m of them or a fill light of their own (").Append(_own.Count).Append(" of the ").Append(_fills.Count).Append(" lone ones); ")
+              .Append(_nFixture).Append(" are lamp fixtures (their lamps are their light). ")
+              .Append(_nTriangles).Append(" judged by their triangles (").Append(_reads.Count).Append(" meshes read, ").Append(_readTime.ElapsedMilliseconds).Append(" ms)")
+              .Append(_nUnread > 0 ? ", " + _nUnread + " by their box (not readable: " + _whyUnread + ")." : ".");
+            _reads.Clear();
             if (_taken.Count > 0)
             {
                 sb.Append("\n    The largest that give light:");

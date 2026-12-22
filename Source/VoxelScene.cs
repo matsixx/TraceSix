@@ -59,7 +59,8 @@ namespace TraceSix.Source
             public bool swinging;    // ... left out of the fine volume until the doors near the camera are still
             public int index;        // its place in _cands and _boxes
             public MeshRenderer r;   // its renderer: "Sun Shadow Mode" = RayTracedWorld switches its game shadow off
-            public bool glow;        // its glowing materials give light (GiEmission.Allowed)
+            public ulong glow;       // bit i: its material i glows and gives light (GiEmission.Allowed)
+            public int group;        // ... while this group of the game's is switched on (GiLampGroups)
         }
 
         // The candidates' boxes, flat, for the scan a rebuild starts with (going through the ~77k Cand objects
@@ -78,6 +79,7 @@ namespace TraceSix.Source
             public RenderTexture occA, occB;     // which blocks of 4 / of 16 voxels hold anything (rays skip the rest)
             public Vector3 origin, nextOrigin;   // minimum corner
             public bool valid;
+            public bool stale;                   // a mesh in it was switched on or off: to be built anew
         }
 
         private static readonly List<Cand> _cands = new List<Cand>();
@@ -237,6 +239,20 @@ namespace TraceSix.Source
             }
         }
         private static bool InUse(int l) => l != Mid || GiConfig.MidVoxels.Value;
+        // The volumes a room can be told from (not the 8 m one) are built.
+        public static bool RoomsBuilt => _lv[0].valid && _lv[2].valid && (_lv[Mid].valid || !InUse(Mid));
+        // The finest built volume that holds a point and what is within margin (m) of it; Levels = none.
+        public static int FinestAt(Vector3 p, float margin)
+        {
+            for (int l = 0; l < Levels; l++)
+            {
+                if (!_lv[l].valid) continue;
+                Vector3 q = p - _lv[l].origin;
+                float far = Res * VoxelSize[l] - margin;
+                if (Mathf.Min(q.x, Mathf.Min(q.y, q.z)) >= margin && Mathf.Max(q.x, Mathf.Max(q.y, q.z)) < far) return l;
+            }
+            return Levels;
+        }
         // Fine Voxel AO: wanted while the voxel light lights the picture (under the ray-traced light only in its split view).
         private static bool AoWanted => GiConfig.FineAo.Value && GiConfig.FineAoStrength.Value > 0f && !GiTest.NoFineAo
             && _passAoVox >= 0 && _passAoDown >= 0 && (!GiRt.Applying || GiConfig.RtView.Value == RtViewMode.Split);
@@ -251,6 +267,7 @@ namespace TraceSix.Source
         {
             GiSunWorld.Forget(true);   // (its list is of these meshes)
             GiCloth.Clear();
+            GiStrings.Reset();
             GiGameGlass.Clear();   // the game's coloured glass: the setting read for the raid
             GiRtGameGlassRefl.Clear();
             _cands.Clear();
@@ -286,7 +303,7 @@ namespace TraceSix.Source
             _kind.Clear();
             for (int l = 0; l < Levels; l++)
             {
-                _lv[l].valid = false;
+                _lv[l].valid = _lv[l].stale = false;
                 Shader.SetGlobalVector(IdOrg[l], Vector4.zero);   // w = 0: "not built" for every reader
             }
             foreach (AoCascade c in _aoc)
@@ -303,10 +320,24 @@ namespace TraceSix.Source
 
         // The hardware ray tracing test (GiRt): every full-detail mesh where it is now, with its solid submeshes
         // (the ones voxelised; null = not a solid surface), and whether it is part of a lamp's own fixture.
-        internal static void EachNear(System.Action<Mesh, Matrix4x4, Material[], Material[], bool, Transform, MeshRenderer, bool> each)
+        internal static void EachNear(System.Action<Mesh, Matrix4x4, Material[], Material[], bool, Transform, MeshRenderer, ulong> each)
         {
             foreach (Cand k in _cands)
                 if (k.near && k.mesh != null) each(k.mesh, k.door != null ? k.door.localToWorldMatrix : k.l2w, k.src, k.glass, k.fixture, k.door, k.r, k.glow);
+        }
+
+        // A group was switched on or off (GiLampGroups): the volumes its glowing meshes are in are built anew.
+        internal static void Switched(int group)
+        {
+            foreach (Cand k in _cands)
+            {
+                if (k.group != group) continue;
+                for (int l = 0; l < Levels; l++)
+                {
+                    Vector3 size = Vector3.one * (Res * VoxelSize[l]);
+                    if (l == _rbLevel || (_lv[l].valid && new Bounds(_lv[l].origin + 0.5f * size, size).Intersects(k.bounds))) _lv[l].stale = true;
+                }
+            }
         }
 
         // for GiSunWorld: the layers of the visible world, and the far-view stand-ins (left out of the voxels and
@@ -406,6 +437,7 @@ namespace TraceSix.Source
                 + ", " + _nStandIn + " left out as far-view stand-ins (" + _standIns.Count + " such meshes in the map), "
                 + _nReplacedRoads + " left out as roads the game draws as generated pieces (" + _replacedRoads.Count + " such roads in the map).");
             GiCloth.Report();
+            GiStrings.Build();
             GiGameGlass.Build();
             GiRtGameGlassRefl.Build();
         }
@@ -553,7 +585,8 @@ namespace TraceSix.Source
             Bounds b = TransformBounds(mesh.bounds, l2w);
             // its glowing materials give light: not a lamp's own fixture, no game light on it (GiEmission)
             bool isFixture = _lampIds.Contains(r.GetInstanceID());
-            bool glow = GiEmission.Allowed(r, mats, count, b, isFixture, near);
+            ulong glow = GiEmission.Allowed(r, mesh, mats, count, l2w, isFixture, near);
+            int group = GiLampGroups.Of(r);
             // drawn = seen in the picture: not a shadow-only caster, and enabled (or disabled only by the game's culling).
             // The enabled test IS needed: without it ~950 never-drawn textureless meshes went into the ray-traced scene and the
             // view rays hit them where nothing is seen.
@@ -575,7 +608,7 @@ namespace TraceSix.Source
                 }
                 int kind = Kind(mats[i]);
                 if (drawnOnly && kind == 0 && !Textured(mats[i])) continue;
-                if (kind == 0 && glow && GiEmission.Of(mats[i]) != null)
+                if (kind == 0 && GiEmission.Bit(glow, i))
                     _nGlowPlain++;   // no colour texture, but it glows: taken (its colour = its tint)
                 else if (kind == 0 && drawn)
                 {
@@ -600,8 +633,9 @@ namespace TraceSix.Source
             if (src == null && glass == null) return;
             if (src == null) src = new Material[count];   // (glass only: nothing for the voxels)
             float ext = Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z));
+            if (ext < 0.25f && count == 1 && src[0] != null) GiStrings.Consider(r, mesh, src[0], l2w, b, isFixture, near, !GiEmission.Bit(glow, 0), group);
             if (ext < 0.25f || ext > 3000f) return;
-            var cand = new Cand { mesh = mesh, l2w = l2w, bounds = b, ext = ext, src = src, glass = glass, near = near, far = far, lod = lod, fixture = isFixture, r = r, glow = glow };
+            var cand = new Cand { mesh = mesh, l2w = l2w, bounds = b, ext = ext, src = src, glass = glass, near = near, far = far, lod = lod, fixture = isFixture, r = r, glow = glow, group = glow != 0 ? group : 0 };
             if (drawn) GiCloth.Consider(r, src);   // the cloth that glows where the sun comes through
             _cands.Add(cand);
             if (layer == _layerHighPoly) _nHighPoly++;
@@ -839,6 +873,7 @@ namespace TraceSix.Source
                 _lv[l].vol = Volume("TraceSix Voxel Opacity " + l);
                 _lv[l].col = Volume("TraceSix Voxel Colour " + l);
                 _lv[l].valid = false;
+                Shader.SetGlobalTexture(IdVox[l], _lv[l].vol);   // (a compute shader needs every one bound, built or not)
             }
             for (int l = 0; l < Levels; l++)
             {
@@ -986,7 +1021,7 @@ namespace TraceSix.Source
                 // How far the camera may be from a volume's centre before it is built anew, as a share of its
                 // width. The 0.5 m and the 1 m one must reach as far as the light cells of their size do.
                 float slack = l == 0 ? GiProbes.FineSlack : l == Mid ? GiProbes.MidSlack : 0.2f;
-                if (!_lv[l].valid || Mathf.Max(Mathf.Abs(d.x), Mathf.Max(Mathf.Abs(d.y), Mathf.Abs(d.z))) > size * slack)
+                if (!_lv[l].valid || _lv[l].stale || Mathf.Max(Mathf.Abs(d.x), Mathf.Max(Mathf.Abs(d.y), Mathf.Abs(d.z))) > size * slack)
                 {
                     StartRebuild(l, cp);
                     return;
@@ -1274,6 +1309,7 @@ namespace TraceSix.Source
                 _aoc[l - AoLevel].dirty = false;
             }
             Level lv = ao ? _aoc[l - AoLevel].lv : _lv[l];
+            lv.stale = false;
             float vs = ao ? AoVoxel[l - AoLevel] : VoxelSize[l], size = Res * vs, snap = vs * 8f;
             // Snapped to whole voxels so a rebuild lands on the same grid as the one before.
             Vector3 c = new Vector3(Mathf.Round(camPos.x / snap) * snap, Mathf.Round(camPos.y / snap) * snap, Mathf.Round(camPos.z / snap) * snap);
@@ -1371,11 +1407,12 @@ namespace TraceSix.Source
             {
                 Cand k = _rbList[_rbIdx++];
                 if (k.mesh == null) continue;
+                ulong glow = GiLampGroups.On(k.group) ? k.glow : 0;
                 for (int s = 0; s < k.src.Length; s++)
                 {
                     Material sm = k.src[s];
                     if (sm == null) continue;
-                    _cb.DrawMesh(k.mesh, k.l2w, VoxMat(sm, k.glow), s, 0);
+                    _cb.DrawMesh(k.mesh, k.l2w, VoxMat(sm, GiEmission.Bit(glow, s)), s, 0);
                     drawn++;
                 }
                 for (int s = 0; k.glass != null && _accumGlass != null && s < k.glass.Length; s++)
@@ -1522,7 +1559,7 @@ namespace TraceSix.Source
                 {
                     Material sm = k.src[s];
                     if (sm == null) continue;
-                    _cb.DrawMesh(k.mesh, k.l2w, VoxMat(sm, k.glow), s, 0);
+                    _cb.DrawMesh(k.mesh, k.l2w, VoxMat(sm, GiEmission.Bit(k.glow, s)), s, 0);
                     drawn++;
                 }
             }

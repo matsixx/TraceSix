@@ -122,11 +122,11 @@ namespace TraceSix.Source
         internal static GraphicsBuffer Tris;
         internal static int TriVerts;
 
-        private sealed class MeshRead { public Vector3[] v; public int[] idx; public string why; }
+        internal sealed class MeshRead { public Vector3[] v; public int[] idx; public string why; }
 
         // A mesh's positions, and its index buffer as the GPU holds it. The game's map meshes are not readable: read back from
         // the GPU (as GiProbes reads them for the rooms' boxes).
-        private static MeshRead ReadMesh(Mesh mesh)
+        internal static MeshRead ReadMesh(Mesh mesh)
         {
             var mr = new MeshRead();
             if (mesh.isReadable) { mr.v = mesh.vertices; return mr; }   // (its indices: GetIndices, submesh by submesh)
@@ -177,6 +177,20 @@ namespace TraceSix.Source
             return mr;
         }
 
+        // Submesh k's corners, three a triangle, as places in mr.v. False = not readable (why).
+        internal static bool SubTriangles(Mesh mesh, int k, MeshRead mr, List<int> sub, ref string why)
+        {
+            sub.Clear();
+            SubMeshDescriptor sd = mesh.GetSubMesh(k);
+            if (sd.topology != MeshTopology.Triangles) { why = why ?? "not triangles"; return false; }
+            if (mr.v == null) { why = why ?? mr.why; return false; }
+            if (mesh.isReadable) { sub.AddRange(mesh.GetIndices(k, true)); return true; }
+            int end = sd.indexStart + sd.indexCount;
+            if (mr.idx == null || end > mr.idx.Length) { why = why ?? "an index buffer smaller than its submeshes"; return false; }
+            for (int i = sd.indexStart; i < end; i++) sub.Add(mr.idx[i] + sd.baseVertex);
+            return true;
+        }
+
         // A pane's triangles in the world (three corners each, appended to into, mirrored ones turned back round): 0 read, 1 not
         // readable (why), 2 its triangles are not where its renderer is (the mesh read wrong). whole: every triangle as Unity draws it.
         private static int PaneTriangles(Pane p, Dictionary<Mesh, MeshRead> reads, List<int> sub, List<Vector3> into, out bool flip, out bool whole, ref string why)
@@ -191,18 +205,8 @@ namespace TraceSix.Source
             bool batched = r.isPartOfStaticBatch;
             int k = batched ? r.subMeshStartIndex + p.sub : p.sub;
             if (k < 0 || k >= mesh.subMeshCount) { why = why ?? "a submesh past its mesh's"; return 1; }
-            SubMeshDescriptor sd = mesh.GetSubMesh(k);
-            if (sd.topology != MeshTopology.Triangles) { why = why ?? "not triangles"; return 1; }
             if (!reads.TryGetValue(mesh, out MeshRead mr)) { mr = ReadMesh(mesh); reads[mesh] = mr; }
-            if (mr.v == null) { why = why ?? mr.why; return 1; }
-            sub.Clear();
-            if (mesh.isReadable) sub.AddRange(mesh.GetIndices(k, true));
-            else
-            {
-                int end = sd.indexStart + sd.indexCount;
-                if (mr.idx == null || end > mr.idx.Length) { why = why ?? "an index buffer smaller than its submeshes"; return 1; }
-                for (int i = sd.indexStart; i < end; i++) sub.Add(mr.idx[i] + sd.baseVertex);
-            }
+            if (!SubTriangles(mesh, k, mr, sub, ref why)) return 1;
             // into the world: a static batch's vertices are there already (the map's batches are made when it is built; one
             // combined at run time, relative to a root, fails the bounds check below), a pane of its own goes through its
             // transform - mirrored, its triangles turned back round (as Unity does when it draws it)

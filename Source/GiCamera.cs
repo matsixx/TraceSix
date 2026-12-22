@@ -68,6 +68,7 @@ namespace TraceSix.Source
         private readonly Vector4[] _steadyUV = new Vector4[2];
         private readonly int[] _steadyFrame = { -10, -10 };
         private readonly int[] _steadySlot = new int[2];   // per eye: the target its last build wrote
+        private readonly GiHeld.Kept[] _steadyHeld = { new GiHeld.Kept(), new GiHeld.Kept() };   // ... where the gun and your arms were in it
         private int _passSteady = -1, _passSteadyEdge = -1, _passApplySteady = -1;
         private bool _steady, _saidSteady;
         // "Share Light Between Eyes" (VR, the right eye when the left was lit this frame): the left eye's Steady history taken
@@ -485,8 +486,8 @@ namespace TraceSix.Source
         }
 
         // "Steady Indirect Light", this eye: the smoothed light blended with its history (reprojected by the view the
-        // history was made with), then the picture from the new history. Rebuilt every eye, every frame (the targets
-        // swap; VR: the eyes' own).
+        // history was made with; the gun and your arms by their own motion too), then the picture from the new history.
+        // Rebuilt every eye, every frame (the targets swap; VR: the eyes' own).
         // share: the left eye's history where it sees the same surface (STEADYSHARE; the share textures set in _cbEye).
         private void BuildSteady(int eye, int frames, bool edge, Matrix4x4 worldToView, Vector4 uvToView, bool share)
         {
@@ -501,6 +502,7 @@ namespace TraceSix.Source
             cb.SetGlobalMatrix(IdSteadyW2V, _steadyW2V[eye]);
             cb.SetGlobalVector(IdSteadyUV, _steadyUV[eye]);
             cb.SetGlobalVector(IdSteadyParams, new Vector4(kept ? 1f : 0f, frames, 0f, 0f));
+            _steadyHeld[eye].Send(cb, kept, frames);
             GiGpuTimer.Pass(cb, SteadyTimed, share ? "history (right eye: the left eye's where it sees the same)" : "history: last frames' light carried over");
             cb.SetRenderTarget(GiMrt.Of(_steadyLight[eye, now], _steadyDepth[eye, now]), _steadyLight[eye, now]);
             cb.DrawProcedural(Matrix4x4.identity, _mat, share ? _passSteadyShare : edge ? _passSteadyEdge : _passSteady, MeshTopology.Triangles, 3);

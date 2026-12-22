@@ -11,7 +11,7 @@ Support my work on Ko-fi: https://ko-fi.com/matsix
 
 - Bounced light from the sun, the sky and the map's lamps, in place of the game's flat ambient
 - Flashlights and weapon lights bounce their light too, yours and other players'
-- Glowing surfaces (signs, screens, billboards, lit logos) light what is around them
+- Glowing surfaces (signs, screens, billboards, lit logos) light what is around them, and so do the Christmas string lights
 - Sunlit cloth (tents, tarps, awnings, flags, camo nets) lets part of the sun through, in its own colour
 - Fine contact shading in tight spots (between shelves, under tables, under low roofs) from a detailed copy of the world around you
 - Doors and windows the game marks open let daylight into the rooms behind them
@@ -20,7 +20,7 @@ Support my work on Ko-fi: https://ko-fi.com/matsix
 - Loot, bodies, your hands and gun lit like the walls around them, without the game's flat ambient on top
 - The scope lenses of WTT-ContentBackport reflect the real surroundings
 - Scopes show the same lighting as the world around them
-- Hardware ray tracing (can be turned off): bounced light, sun and lamp shadows and ambient occlusion traced against the real geometry, with the characters near you and the swaying trees (bent by the wind) in the ray-traced scene, reflections in the game's windows, and the same light through scopes
+- Hardware ray tracing (off by default): bounced light, sun and lamp shadows and ambient occlusion traced against the real geometry, with the characters near you and the swaying trees (bent by the wind) in the ray-traced scene, reflections in the game's windows, and the same light through scopes
 - The ray-traced light is denoised the way NVIDIA's ReBLUR does it (a blur before and after the history, a stabilized result), areas that just came into view start from the voxel light instead of a single ray, and a lamp or flashlight switching on or off shows in the bounced light within a few frames
 - Off-screen reflection rays for ReflectSix
 - Compatible with VR
@@ -28,7 +28,7 @@ Support my work on Ko-fi: https://ko-fi.com/matsix
 ## Requirements
 
 - SPT 4.1.
-- Ray tracing (on by default; without it you get the voxel light): a GPU and driver with DirectX ray tracing tier 1.1, about 1 GB of free video memory. Tested on an AMD RX 9070 XT; players report it working on an AMD RX 7900 XTX and on NVIDIA cards down to an RTX 3080 10 GB.
+- Ray tracing (off by default, turn on Ray Tracing; without it you get the voxel light): a GPU and driver with DirectX ray tracing tier 1.1, about 1 GB of free video memory. Tested on an AMD RX 9070 XT; players report it working on an AMD RX 7900 XTX and on NVIDIA cards down to an RTX 3080 10 GB.
 
 ## Install
 
@@ -66,7 +66,9 @@ explains itself in the menu. The tables below are the basic view; tick **Advance
 | Share Light Between Eyes | On | VR: the right eye takes the left eye's light where both see the same surface. A little cheaper. Needs Steady Indirect Light (Advanced). |
 | Maps Without Indirect Light | laboratory,labyrinth | Maps the mod stays off on. The Lab and the Labyrinth are lit by lamps alone and look as intended with the game's own light. |
 | Glowing Surfaces Give Light | On | Signs, screens and other glowing surfaces light what is around them. |
-| Remove Game Ambient From Objects | On | Loot, bodies, hands and guns lose the game's flat ambient light, so they are lit like the walls around them. |
+| String Lights Give Light | On | The Christmas string lights light what is around them, while they are lit. |
+| String Lights Strength | 1 | How bright that light is. |
+| Remove Game Ambient From Objects | On | Loot, bodies, hands and guns lose the light the game adds to them alone (flat ambient, extra sky light on hands and gun), so they are lit like the walls around them. |
 | Object Reflections | Auto | What loot, bodies, hands and guns reflect. Auto = their real surroundings with ReflectSix, else their built-in picture dimmed to the light around them. |
 | Light Through Cloth | 0.8 | How much sun gets through sunlit cloth. 0 = cloth stops light like a wall. |
 | Even Light on Nets | On | Nets, fences, grates and far foliage get one even light instead of rings and moiré. |
@@ -89,7 +91,7 @@ explains itself in the menu. The tables below are the basic view; tick **Advance
 
 | Setting | Default | What it does |
 |---|---|---|
-| Ray Tracing | On | Hardware ray tracing. On a GPU without it the mod uses the voxel light. The game pauses for a few seconds once, when a raid starts, while the map is read in. |
+| Ray Tracing | Off | Hardware ray tracing. On a GPU without it the mod uses the voxel light. The game pauses for a few seconds once, when a raid starts, while the map is read in. |
 | RT Global Illumination | On | The bounced light comes from the rays instead of the voxel lookup. |
 | Pixel Step | 3 | Rays are traced from one pixel in every N x N. Higher = cheaper, softer. |
 | Move Traced Pixels | Off | The traced pixel moves round its block, so thin things (cables, railings) get their own light. |

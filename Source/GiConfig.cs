@@ -41,6 +41,8 @@ namespace TraceSix.Source
         public static readonly FixedSetting<bool> SplitRedo = new FixedSetting<bool>(true);
         public static readonly FixedSetting<bool> LensMask = new FixedSetting<bool>(true);   // GiCamera: _GiLensMask; false = the pixels the lens never shows lit too
         public static readonly FixedSetting<bool> OpenHoles = new FixedSetting<bool>(true);
+        public static ConfigEntry<bool> Strings;         // GiStrings
+        public static ConfigEntry<float> StringsStrength;
         public static ConfigEntry<bool> ObjAmbientOff;   // GiObjectLight
         public static ConfigEntry<ObjectReflectionsMode> ObjRefl;
         public static ConfigEntry<float> ClothLight;     // GiCloth
@@ -193,10 +195,16 @@ namespace TraceSix.Source
                 + "windows - give light too, bounced onto what is around them, as bright as the game draws them. The glow of "
                 + "a lamp's own fixture is left to that lamp's light. Switches at once; which surfaces glow is worked out "
                 + "when a raid starts.", 88));
+            Strings = cfg.Bind(G, "String Lights Give Light", true, Basic(
+                "The Christmas string lights give light: every bulb that is lit lights what is right beside it in its own colour, "
+                + "and all of them together light the area around them. No shadows from them up close. Does nothing on a map "
+                + "without them.", 88));
+            StringsStrength = cfg.Bind(G, "String Lights Strength", 1f, Basic(
+                "How bright the light from string lights is. 1 = what their glow gives.", 88, new AcceptableValueRange<float>(0f, 5f)));
             ObjAmbientOff = cfg.Bind(G, "Remove Game Ambient From Objects", true, Basic(
-                "Loot, bodies, and your hands and gun: the flat ambient light the game adds to them (one value for the whole "
-                + "map, the same indoors as out) is taken out, so they are lit like the walls around them. Off = that ambient "
-                + "stays on top of this mod's light.", 87));
+                "Loot, bodies, and your hands and gun: the light the game adds to them alone (a flat ambient, the same for the "
+                + "whole map indoors and out, and extra sky light on the hands, gun and loot) is taken out, so they are lit like "
+                + "the walls around them. Off = the game's light stays on them, on top of this mod's.", 87));
             ObjRefl = cfg.Bind(G, "Object Reflections", ObjectReflectionsMode.Auto, Basic(
                 "Loot, bodies, and your hands and gun reflect a fixed picture built into their material (mostly a studio or "
                 + "outdoor photo), as bright in a dark room as in daylight. Game = as the game draws it. FollowTheLight = as "
@@ -295,7 +303,7 @@ namespace TraceSix.Source
                 + "backport's glass are not changed.", 94));
 
             //--- 3. Ray Tracing ------------------------------------------------------------------------------
-            RtTest = cfg.Bind(R, "Ray Tracing", true, Basic(
+            RtTest = cfg.Bind(R, "Ray Tracing", false, Basic(
                 "Hardware ray tracing against the map's real geometry (needs a GPU and driver with DirectX ray tracing "
                 + "tier 1.1). With it on the lighting comes from the rays: the sun's shadows of the map, its trees (swaying "
                 + "with the wind) and the characters near you, the lamps' shadows (the game's lamp shadow maps are switched "

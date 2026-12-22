@@ -100,6 +100,11 @@ namespace TraceSix.Source
         // a door opening lets the rays (and the sun and lamps) through its doorway as it swings.
         private struct DoorPart { public int index; public Transform t; public Matrix4x4 sent; }
         private static readonly List<DoorPart> _doors = new List<DoorPart>();
+        // A mesh whose glow the game switches (GiLampGroups) is in the scene twice, with its glow and without; the copy that is not
+        // so at the time is kept far below the map.
+        private struct SwitchedPart { public int lit, dark, group; public bool on; public Matrix4x4 at; }
+        private static readonly List<SwitchedPart> _switched = new List<SwitchedPart>();
+        private static readonly Matrix4x4 FarBelow = Matrix4x4.Translate(new Vector3(0f, -1000f, 0f));
         private static int[] _doorIdx = new int[16];
         private static float[] _doorMat = new float[16 * 12];
 
@@ -234,18 +239,33 @@ namespace TraceSix.Source
                 if (!moved) continue;
                 d.sent = m;
                 _doors[i] = d;
+                Send(d.index, m);
+            }
+            for (int i = 0; i < _switched.Count; i++)
+            {
+                SwitchedPart p = _switched[i];
+                bool on = GiLampGroups.On(p.group);
+                if (on == p.on) continue;
+                p.on = on;
+                _switched[i] = p;
+                Send(p.lit, on ? p.at : FarBelow * p.at);
+                Send(p.dark, on ? FarBelow * p.at : p.at);
+            }
+            if (n > 0) RtUpdateInstances(n, _doorIdx, _doorMat);
+            LastDoorsSent = n;
+
+            void Send(int index, Matrix4x4 m)
+            {
                 if (n == _doorIdx.Length)
                 {
                     System.Array.Resize(ref _doorIdx, n * 2);
                     System.Array.Resize(ref _doorMat, n * 2 * 12);
                 }
-                _doorIdx[n] = d.index;
+                _doorIdx[n] = index;
                 for (int r = 0; r < 3; r++)
                     for (int c = 0; c < 4; c++) _doorMat[n * 12 + r * 4 + c] = m[r, c];
                 n++;
             }
-            if (n > 0) RtUpdateInstances(n, _doorIdx, _doorMat);
-            LastDoorsSent = n;
         }
 
         // For the frame-spike line (Debug Log): what the ray tracing did around then.
@@ -308,6 +328,7 @@ namespace TraceSix.Source
             _builtFor = 0;
             _ready = false;
             _doors.Clear();
+            _switched.Clear();
             GiRtTrees.Clear();
             _firstMats.Clear();
             _tracedSolid.Clear();
@@ -824,6 +845,7 @@ namespace TraceSix.Source
             var varIndex = new Dictionary<string, int>();
             int varCopies = 0;
             _doors.Clear();
+            _switched.Clear();
             GiRtTrees.Clear();
             var windKinds = new Dictionary<int, int[]>();   // a swaying tree's mesh -> its submeshes' kinds, for the wind
             _firstMats.Clear();
@@ -836,7 +858,7 @@ namespace TraceSix.Source
                 if (src != null && k < src.Length && src[k] != null) return src[k];
                 return textures && glass != null && k < glass.Length ? glass[k] : null;
             }
-            void Place(Mesh mesh, Matrix4x4 l2w, Material[] src, Material[] glass, bool fixture, Transform door, MeshRenderer rend, bool glow)
+            void Place(Mesh mesh, Matrix4x4 l2w, Material[] src, Material[] glass, bool fixture, Transform door, MeshRenderer rend, ulong glow)
             {
                 if (door != null) _doors.Add(new DoorPart { index = instMesh.Count, t = door, sent = l2w });
                 else GiRtTrees.Consider(instMesh.Count, rend, mesh, l2w);
@@ -856,7 +878,7 @@ namespace TraceSix.Source
                         Material e = Part(src, glass, k);
                         bool g = e != null && src[k] == null;
                         cut[i][k] = g || (e != null && VoxelScene.Cutout(e));
-                        tileOf[i][k] = TileFor(e, glow);
+                        tileOf[i][k] = TileFor(e, GiEmission.Bit(glow, k));
                         took.Append(k > 0 ? ", " : "").Append(e != null ? e.name + " #" + e.GetInstanceID() + (g ? " GLASS" : "") : "none")
                             .Append(" (tile ").Append(tileOf[i][k]).Append(')');
                     }
@@ -887,7 +909,7 @@ namespace TraceSix.Source
                     for (int k = 0; k < src.Length && k < mesh.subMeshCount; k++)
                     {
                         Material e = Part(src, glass, k);
-                        int t = e != null ? TileFor(e, glow) : -1;
+                        int t = e != null ? TileFor(e, GiEmission.Bit(glow, k)) : -1;
                         if (mine == null && t != tileOf[i][k]) mine = (int[])tileOf[i].Clone();
                         if (mine != null) mine[k] = t;
                     }
@@ -908,7 +930,16 @@ namespace TraceSix.Source
                 for (int r = 0; r < 3; r++)
                     for (int c = 0; c < 4; c++) instMat.Add(l2w[r, c]);
             }
-            VoxelScene.EachNear(Place);
+            VoxelScene.EachNear((mesh, l2w, src, glass, fixture, door, rend, glow) =>
+            {
+                int group = glow != 0 && door == null ? GiLampGroups.Of(rend) : 0;
+                if (group == 0) { Place(mesh, l2w, src, glass, fixture, door, rend, glow); return; }
+                bool on = GiLampGroups.On(group);
+                _switched.Add(new SwitchedPart { lit = instMesh.Count, dark = instMesh.Count + 1, group = group, on = on, at = l2w });
+                Place(mesh, on ? l2w : FarBelow * l2w, src, glass, fixture, null, null, glow);
+                Place(mesh, on ? FarBelow * l2w : l2w, src, glass, fixture, null, null, 0UL);
+            });
+            if (_switched.Count > 0) Plugin.LogDetail("[TraceSix] Ray tracing: " + _switched.Count + " glowing meshes the game switches are in the scene lit and unlit.");
             GlassParts = glassParts;
             if (glassParts > 0) Plugin.LogDetail("[TraceSix] Ray tracing: " + glassParts + " glass parts of meshes are in the scene as see-through, tinting the sun's light.");
             double listMs = sw.Elapsed.TotalMilliseconds;
@@ -925,7 +956,7 @@ namespace TraceSix.Source
                     Mesh tm = TerrainMesh(t, out int tris);
                     _terrain.Add(tm);
                     terrainTris += tris;
-                    Place(tm, Matrix4x4.Translate(t.transform.position), null, null, false, null, null, false);
+                    Place(tm, Matrix4x4.Translate(t.transform.position), null, null, false, null, null, 0UL);
                 }
                 catch (Exception e) { Plugin.MyLog.LogWarning("[TraceSix] Ray tracing: terrain '" + t.name + "' could not be made into triangles: " + e.GetType().Name + ": " + e.Message); }
             }

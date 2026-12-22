@@ -44,6 +44,7 @@ namespace TraceSix.Source
             public Texture2D cookie;               // a spot's (the game's light pass shapes its beam by the alpha)
             public bool fill;                      // by its name the artists' stand-in for bounced light (IsFill)
             public Lamp[] mates;                   // a fill light's: the other lights of its lamp (same parent), the real ones
+            public bool own;                       // a lone fill that is a glowing surface's own light (GiEmission): lit and bounced like a lamp
             public bool cellsOn;                   // on or off as the light cells last learned it (Switched)
             public float flipAt;                   // when it was first seen the other way (0 = not)
             public string name;                    // (for the log: a destroyed Light has none to ask)
@@ -58,7 +59,8 @@ namespace TraceSix.Source
         // - its MainSpot and Cookie objects inactive, only the PointGI on) and the glow the player sees around the
         // bulb is then the fill's alone; skipped, the lamp bounced nothing. Next to a lit real light it stays out
         // (that light's bounce is worked out here; the fill stands for the same light). A fill with no other
-        // light beside it (a stand-in placed on its own) stays out too.
+        // light beside it (a stand-in placed on its own) stays out too - unless it is what a glowing surface lights
+        // its surroundings with (own: Interchange's 'tRendGI' under a storefront's purple ceiling).
         // GiLightPass while the rays own the lamps: lamp i's light (null: gone), and whether it is the game's fill light,
         // all that is lit of its lamp now, an infrared one
         internal static int LampCount => _all.Count;
@@ -77,6 +79,7 @@ namespace TraceSix.Source
         public static float FillReach = 0.75f;
         private static bool StandsIn(Lamp k)
         {
+            if (k.own) return true;
             if (k.mates == null || k.mates.Length == 0) return false;
             float reach = GiLightPass.RaysOwnLamps ? k.range * FillReach : 0f;
             foreach (Lamp m in k.mates) if (m.on && !m.gone && m.range >= reach) return false;
@@ -393,13 +396,33 @@ namespace TraceSix.Source
             Shader.SetGlobalFloat(IdFlashCount, 0f);
         }
 
-        // Where every light of the map stood as the raid loaded, on or off (GiEmission: a glowing surface
-        // with one on it is that lamp's, and its light is the lamp's).
-        internal static void Places(List<Vector3> into)
+        // Where the map's lamps stood as the raid loaded, lit or switched off for now (GiEmission: a glowing surface with one
+        // on it is that lamp's, and its light is the lamp's). Not one the level has put away (Ground Zero's '..._source_off'
+        // groups) or that has no light to give. lone: the fill lights with no real light of their lamp within LoneGap.
+        internal struct LoneFill { public int at; public Vector3 pos; public float range, power; }
+        private const float LoneGap = 3f;
+        internal static void Places(List<Vector3> lamps, List<LoneFill> lone)
         {
-            foreach (Lamp k in _all)
-                if (k.light != null && !k.moves) into.Add(k.pos);
+            for (int i = 0; i < _all.Count; i++)
+            {
+                Lamp k = _all[i];
+                if (k.moves || !Gives(k)) continue;
+                if (k.fill && !Paired(k)) lone.Add(new LoneFill { at = i, pos = k.pos, range = k.range, power = k.col.maxColorComponent });
+                else lamps.Add(k.pos);
+            }
         }
+
+        private static bool Gives(Lamp k) => k.light != null && !k.gone && k.range > 0.5f && k.col.maxColorComponent > 0.01f && GiCulling.Present(k.light.gameObject);
+
+        private static bool Paired(Lamp k)
+        {
+            if (k.mates == null) return false;
+            foreach (Lamp m in k.mates) if ((m.pos - k.pos).sqrMagnitude < LoneGap * LoneGap && Gives(m)) return true;
+            return false;
+        }
+
+        // A lone fill (its place in Places) is a glowing surface's own light.
+        internal static void OwnLight(int at) => _all[at].own = true;
 
         // Once, while the raid loads: every point and spot light of the map, also the ones the game has
         // switched off or whose building is not loaded in yet (they come on as the player gets near).
@@ -462,7 +485,7 @@ namespace TraceSix.Source
                 + fillsOn + " the game's own fill lights by name (...GI; " + fills + " in the map): " + (GiConfig.Fills.Value ? "bounced like any lamp (the setting)."
                     : standIns + " of them bounced, being all that is lit of their lamp (its real light switched off by the game), the rest not.")
                 + " The game works in " + QualitySettings.activeColorSpace + " colour space.");
-            Plugin.LogDetail("[TraceSix] Lamps in a fixture: for " + _started + " spots the light starts at the far side of the lamp's own fixture, not at the game's Light above it (never more than 3 m or a third of its reach along).");
+            Plugin.LogDetail("[TraceSix] Lamps in a fixture: for " + _started + " spots the light starts at the far side of the lamp's own fixture or glowing screen, not at the game's Light above it (never more than 3 m or a third of its reach along).");
         }
 
         private static void Read(Lamp k)
@@ -553,35 +576,72 @@ namespace TraceSix.Source
         //   The fixture = the meshes under the lamp's EFT.Interactive.LampController that the spot's axis
         // passes through; its far side = their farthest corner along that axis. Never more than 3 m or a third
         // of the lamp's reach: a lamp post in one mesh with its arm would otherwise push it to the ground.
+        //   A shadowless spot without a LampController: the glowing thing it was placed with and shines through (Ground
+        // Zero's lobby screens have theirs 0.9 m behind the picture, in the wall) - ScreenBefore.
         private static int _started;
         private static float StartOf(Lamp k)
         {
             if (k.light == null) return 0f;
             Component fixture = k.light.GetComponentInParent<EFT.Interactive.LampController>(true);
-            if (fixture == null) return 0f;
+            if (fixture == null) return ScreenBefore(k);
             Vector3 f = k.fwd, side = Vector3.Cross(f, Mathf.Abs(f.y) < 0.9f ? Vector3.up : Vector3.right).normalized, across = Vector3.Cross(f, side);
             float far = 0f;
             foreach (MeshFilter mf in fixture.GetComponentsInChildren<MeshFilter>(true))
-            {
-                Mesh m = mf.sharedMesh;
-                if (m == null || mf.GetComponent<MeshRenderer>() == null) continue;
-                Bounds b = m.bounds;
-                Matrix4x4 l2w = mf.transform.localToWorldMatrix;
-                float d0 = float.MaxValue, d1 = float.MinValue, s0 = float.MaxValue, s1 = float.MinValue, a0 = float.MaxValue, a1 = float.MinValue;
-                for (int c = 0; c < 8; c++)
-                {
-                    Vector3 w = l2w.MultiplyPoint3x4(b.center + Vector3.Scale(b.extents, new Vector3((c & 1) != 0 ? 1f : -1f, (c & 2) != 0 ? 1f : -1f, (c & 4) != 0 ? 1f : -1f))) - k.pos;
-                    float d = Vector3.Dot(w, f), s = Vector3.Dot(w, side), a = Vector3.Dot(w, across);
-                    d0 = Mathf.Min(d0, d); d1 = Mathf.Max(d1, d);
-                    s0 = Mathf.Min(s0, s); s1 = Mathf.Max(s1, s);
-                    a0 = Mathf.Min(a0, a); a1 = Mathf.Max(a1, a);
-                }
-                // the axis passes through this mesh's box, in front of the lamp
-                if (s0 <= 0f && s1 >= 0f && a0 <= 0f && a1 >= 0f && d1 > far) far = d1;
-            }
+                if (mf.sharedMesh != null && mf.GetComponent<MeshRenderer>() != null && OnAxis(k, mf, f, side, across, out _, out float d1) && d1 > far) far = d1;
             far = Mathf.Min(far, 3f, k.range / 3f);
             if (far > 0.05f) _started++;
             return far > 0.05f ? far : 0f;
+        }
+
+        // The spot's axis passes through the mesh's box, which lies from d0 to d1 along it.
+        private static bool OnAxis(Lamp k, MeshFilter mf, Vector3 f, Vector3 side, Vector3 across, out float d0, out float d1)
+        {
+            Bounds b = mf.sharedMesh.bounds;
+            Matrix4x4 l2w = mf.transform.localToWorldMatrix;
+            float s0 = float.MaxValue, s1 = float.MinValue, a0 = float.MaxValue, a1 = float.MinValue;
+            d0 = float.MaxValue;
+            d1 = float.MinValue;
+            for (int c = 0; c < 8; c++)
+            {
+                Vector3 w = l2w.MultiplyPoint3x4(b.center + Vector3.Scale(b.extents, new Vector3((c & 1) != 0 ? 1f : -1f, (c & 2) != 0 ? 1f : -1f, (c & 4) != 0 ? 1f : -1f))) - k.pos;
+                float d = Vector3.Dot(w, f), s = Vector3.Dot(w, side), a = Vector3.Dot(w, across);
+                d0 = Mathf.Min(d0, d); d1 = Mathf.Max(d1, d);
+                s0 = Mathf.Min(s0, s); s1 = Mathf.Max(s1, s);
+                a0 = Mathf.Min(a0, a); a1 = Mathf.Max(a1, a);
+            }
+            return s0 <= 0f && s1 >= 0f && a0 <= 0f && a1 >= 0f;
+        }
+
+        // How far along its axis a shadowless spot leaves the glowing mesh placed with it (under the same parent, or one object
+        // further down): a screen, a lit poster, no thicker than 2 m. 0 = it shines through none.
+        private const int GroupMost = 40;   // a parent of more objects is a part of the map, not the thing the light belongs to
+        private static readonly List<Material> _screenMats = new List<Material>();
+        private static float ScreenBefore(Lamp k)
+        {
+            Transform p = k.light.transform.parent;
+            if (p == null || p.childCount > GroupMost || k.light.shadows != LightShadows.None) return 0f;
+            Vector3 f = k.fwd, side = Vector3.Cross(f, Mathf.Abs(f.y) < 0.9f ? Vector3.up : Vector3.right).normalized, across = Vector3.Cross(f, side);
+            float far = Through(k, p, f, side, across);
+            for (int i = 0; i < p.childCount; i++)
+            {
+                Transform c = p.GetChild(i);
+                far = Mathf.Max(far, Through(k, c, f, side, across));
+                for (int j = 0; j < c.childCount && c.childCount <= GroupMost; j++) far = Mathf.Max(far, Through(k, c.GetChild(j), f, side, across));
+            }
+            if (far <= 0.05f) return 0f;
+            _started++;
+            return far + 0.05f;   // (just clear of the picture: a flat screen's box ends in it)
+        }
+
+        private static float Through(Lamp k, Transform t, Vector3 f, Vector3 side, Vector3 across)
+        {
+            MeshFilter mf = t.GetComponent<MeshFilter>();
+            MeshRenderer r = mf != null ? t.GetComponent<MeshRenderer>() : null;
+            if (r == null || mf.sharedMesh == null || !OnAxis(k, mf, f, side, across, out float d0, out float d1)) return 0f;
+            if (d1 - d0 > 2f || d1 > Mathf.Min(3f, k.range / 3f)) return 0f;
+            r.GetSharedMaterials(_screenMats);
+            foreach (Material m in _screenMats) if (GiEmission.Of(m) != null) return d1;
+            return 0f;
         }
 
         // A still lamp that has gone out or come on: the light cells round it are woken (GiProbes.WakeLamp), or
@@ -779,7 +839,7 @@ namespace TraceSix.Source
                   .Append(". For the indirect light: ").Append(!k.on ? "NOT LIT" + why : k.moves ? moving
                       : k.fill && (!GiConfig.Fills.Value || GiLightPass.RaysOwnLamps) && !StandsIn(k) ? "NOT BOUNCED: by its name the game's own fill light (" + (GiLightPass.RaysOwnLamps ? "dark while the rays own the lamps)" : "Bounce Fill Lights is off)")
                         + (k.mates != null && k.mates.Length > 0 ? ", and its lamp's real light is on and reaches about as far" : ", standing on its own")
-                      : k.fill && (!GiConfig.Fills.Value || GiLightPass.RaysOwnLamps) ? (used ? "IN USE" : "lit, not among those in use") + " - a fill light, bounced as its lamp's light (all that is lit of it, or its lit lights reach less far)"
+                      : k.fill && (!GiConfig.Fills.Value || GiLightPass.RaysOwnLamps) ? (used ? "IN USE" : "lit, not among those in use") + " - a fill light, " + (k.own ? "bounced as a glowing surface's own light" : "bounced as its lamp's light (all that is lit of it, or its lit lights reach less far)")
                       : used ? "IN USE" : "lit, not among those in use")
                   .Append(k.spot ? (k.cookie != null && _cookieSlice.ContainsKey(k.cookie.GetInstanceID()) ? ", taken as a spot shaped by its cookie" : k.cookie != null ? ", taken as a spot; its cookie is read once the lamp is in use" : ", taken as a spot with the stock soft rim")
                       : l.cookie != null ? ", taken as a point light, every direction alike (its cube cookie is NOT read)" : ", taken as a point light, every direction alike").Append('.');

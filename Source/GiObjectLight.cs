@@ -30,6 +30,9 @@ namespace TraceSix.Source
     //   OBJCLEAR, or OBJAMB keeping the ambient alone). Auto = Remove in a picture ReflectSix reflects in - it traces these
     //   pixels too, by the gloss their material also writes into the G-buffer (GBuffer1), so the fixed picture would come on
     //   top of the real reflection - and FollowTheLight elsewhere, where the fixed picture is all they reflect.
+    // A third term comes after the lighting: the game's AmbientHighlight, the sky's light once more (x up to 1.7 by the sun's
+    // height) on the pixels of the stencil types its scene lists (hands by default: your hands and gun, loot). Its light sits
+    // in a property block, out of GameAmbient's reach: "Remove Game Ambient From Objects" empties its command buffer instead.
     // Not RenderSettings itself: blacking it out takes the ambient off smoke, particles and other see-through effects too,
     // which this mod's light never reaches.
     // Only around a render this mod lights: Begin next to GameAmbient.Zero, End next to GameAmbient.Restore.
@@ -60,6 +63,52 @@ namespace TraceSix.Source
         private static bool _r6Looked;
         private static ConfigEntry<bool> _r6Enabled, _r6Scopes;
 
+        // AmbientHighlight records its buffer anew at the end of every frame (OnRenderObject, the game's main camera only), so
+        // emptied before a render it is back by itself for the next one this mod does not light.
+        private static AmbientHighlight _highlight;
+        private static CommandBuffer _highlightBuffer;
+        private static Camera _highlightCamera;
+        private static bool _highlightSaid;
+        private static readonly int[] IdHighlightSh =
+        {
+            Shader.PropertyToID("_SHAr"), Shader.PropertyToID("_SHAg"), Shader.PropertyToID("_SHAb"),
+            Shader.PropertyToID("_SHBr"), Shader.PropertyToID("_SHBg"), Shader.PropertyToID("_SHBb"), Shader.PropertyToID("_SHC")
+        };
+
+        // GiHandsHighlightPatch
+        internal static void HighlightRecorded(AmbientHighlight highlight, CommandBuffer buffer, Camera camera)
+        {
+            if (!ReferenceEquals(_highlight, highlight)) _highlightSaid = false;
+            _highlight = highlight;
+            _highlightBuffer = buffer;
+            _highlightCamera = camera;
+        }
+
+        private static void TakeHighlightOut(Camera cam)
+        {
+            if (_highlight == null || _highlightBuffer == null || cam != _highlightCamera) return;   // (its buffers go with it)
+            _highlightBuffer.Clear();
+            if (_highlightSaid) return;
+            _highlightSaid = true;
+            var said = new StringBuilder("[TraceSix] The game's extra sky light on hands, gun and loot is taken out:");
+            DescribeHighlight(said);
+            Plugin.LogDetail(said.ToString());
+        }
+
+        // What it would add now for each stencil type it lists, before the surface's colour and the game's interior mask.
+        private static void DescribeHighlight(StringBuilder sb)
+        {
+            MaterialPropertyBlock block = _highlight != null ? _highlight._mpb : null;
+            if (block == null || _highlight._highlightSettings == null || !TODSkyProvider.IsAvailable) { sb.Append(" none here"); return; }
+            for (int i = 0; i < 7; i++) _sh[i] = block.GetVector(IdHighlightSh[i]);
+            string up = Eval(Vector3.up), sideways = Eval(Vector3.forward);
+            float sunHeight = -TODSkyProvider.Instance.LightObject.transform.forward.y;
+            foreach (AmbientHighlight.HighlightSettings setting in _highlight._highlightSettings)
+                sb.Append(' ').Append(setting.StencilTypeToUse).Append(" x ").Append(Mathf.Lerp(setting.HighlightMinMultiplier,
+                    setting.HighlightMaxMultiplier, setting.HighlightIntensityCurve.Evaluate(sunHeight)).ToString("F2")).Append(',');
+            sb.Append(" of facing up ").Append(up).Append(", sideways ").Append(sideways);
+        }
+
         // Before the camera renders (OnPreRender), when this mod's light goes into its picture. Every render (each eye's, in VR;
         // GiCamera and GiRtCamera may both call it for one): the switches are set anew each time, End having cleared them.
         internal static void Begin(Camera cam)
@@ -67,6 +116,7 @@ namespace TraceSix.Source
             if (cam == null) return;
             if (!_cams.TryGetValue(cam, out CamState c)) _cams[cam] = c = new CamState();
             c.frame = Time.frameCount;
+            if (GiConfig.ObjAmbientOff.Value) TakeHighlightOut(cam);
             int mode = ModeFor(cam, c);
             if (mode == 0 || !Ready())
             {
@@ -234,7 +284,9 @@ namespace TraceSix.Source
             sb.Append("\n  Unity's ambient on loot, bodies and hands (").Append(RenderSettings.ambientMode).Append(", baked light probes ")
               .Append(probes != null ? probes.count : 0).Append("): facing up ").Append(Eval(Vector3.up)).Append(", sideways ").Append(Eval(Vector3.forward))
               .Append(", down ").Append(Eval(Vector3.down)).Append(GiConfig.ObjAmbientOff.Value ? " - taken out of them" : " - left on them")
-              .Append(". Their own reflections (").Append(GiConfig.ObjRefl.Value).Append("):");
+              .Append(". The game's extra sky light on them:");
+            DescribeHighlight(sb);
+            sb.Append(GiConfig.ObjAmbientOff.Value ? " - taken out" : " - left on them").Append(". Their own reflections (").Append(GiConfig.ObjRefl.Value).Append("):");
             int cams = 0;
             foreach (KeyValuePair<Camera, CamState> kv in _cams)
             {

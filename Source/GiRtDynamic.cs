@@ -51,7 +51,6 @@ namespace TraceSix.Source
             public Mesh mesh;
             public Material[] mats;
             public int lod;                    // its level of detail in a LODGroup of the character (-1 none)
-            public bool held;                  // the held item's (under HandsController.ControllerGameObject)
         }
         private sealed class Char
         {
@@ -111,7 +110,6 @@ namespace TraceSix.Source
             if (!on)
             {
                 _moverCount = 0;
-                _ownChar = null;
                 GiveBack(-1);
                 if (!_sentEmpty) { Send(rc, slot, 0, 0, 0); _sentEmpty = true; }
                 return;
@@ -136,7 +134,6 @@ namespace TraceSix.Source
                     _near.Add(new KeyValuePair<float, EFT.Player>(d2, p));
                 }
             _near.Sort(Nearer);
-            _ownChar = null;
             int max = Mathf.Clamp(GiConfig.RtDynMax.Value, 1, 64);
 
             _ni = 2; _nr = 0; _nf = 0;
@@ -148,7 +145,6 @@ namespace TraceSix.Source
                 EFT.Player p = _near[k].Value;
                 Char c = Entry(p, now);
                 bool own = p.IsYourPlayer;
-                if (own) _ownChar = c;
                 Push(ref _ints, ref _ni, own ? 1 : 0);
                 int partsAt = _ni;
                 Push(ref _ints, ref _ni, 0);
@@ -407,7 +403,7 @@ namespace TraceSix.Source
             foreach (Renderer r in _scratch)
             {
                 if (r is SkinnedMeshRenderer) l.skinned++;
-                else AddPart(parts, r, false);
+                else AddPart(parts, r);
             }
             _scratch.Clear();
             _lodOf.Clear();
@@ -699,13 +695,12 @@ namespace TraceSix.Source
             if (apart) ReadLods(hands.transform);
             _scratch.Clear();
             root.GetComponentsInChildren(true, _scratch);
-            Transform heldUnder = hands != null && hands.transform != root ? hands.transform : null;
-            foreach (Renderer r in _scratch) AddPart(parts, r, heldUnder != null && r.transform.IsChildOf(heldUnder));
+            foreach (Renderer r in _scratch) AddPart(parts, r);
             if (apart)
             {
                 _scratch.Clear();
                 hands.GetComponentsInChildren(true, _scratch);
-                foreach (Renderer r in _scratch) AddPart(parts, r, true);
+                foreach (Renderer r in _scratch) AddPart(parts, r);
             }
             _scratch.Clear();
             _lodOf.Clear();
@@ -737,17 +732,17 @@ namespace TraceSix.Source
             _groups.Clear();
         }
 
-        private static void AddPart(List<Part> parts, Renderer r, bool held)
+        private static void AddPart(List<Part> parts, Renderer r)
         {
             int lod = _lodOf.TryGetValue(r.GetInstanceID(), out int l) ? l : -1;
             if (r is SkinnedMeshRenderer s)
             {
-                if (s.sharedMesh != null) parts.Add(new Part { r = r, skin = s, mesh = s.sharedMesh, mats = r.sharedMaterials, lod = lod, held = held });
+                if (s.sharedMesh != null) parts.Add(new Part { r = r, skin = s, mesh = s.sharedMesh, mats = r.sharedMaterials, lod = lod });
             }
             else if (r is MeshRenderer)
             {
                 MeshFilter mf = r.GetComponent<MeshFilter>();
-                if (mf != null && mf.sharedMesh != null) parts.Add(new Part { r = r, mesh = mf.sharedMesh, mats = r.sharedMaterials, lod = lod, held = held });
+                if (mf != null && mf.sharedMesh != null) parts.Add(new Part { r = r, mesh = mf.sharedMesh, mats = r.sharedMaterials, lod = lod });
             }
         }
 
@@ -1023,25 +1018,17 @@ namespace TraceSix.Source
 
         internal static void NoShadowMotion(CommandBuffer cb) => cb.SetGlobalFloat(IdCharCount, 0f);
 
-        // --- your hands and the held item's own motion, for the shadows' histories ---------------------------------------
+        // --- the held item's own motion, for the ray-traced histories -----------------------------------------------------
         // Your hands and gun bob with the walk and sway and tilt with the view - not as the camera or your body's root moves,
-        // which is all the shadows' histories went by: a smear, or fresh grain, on them while moving. RTSUNTEMPORAL and
-        // RTLAMPTEMPORAL take a point within the held item's box (+ HandsMargin: the hands round it) back by the motion of its
-        // biggest rigid part since the last frame, before the camera's. Set once a frame before both (GiRt.OnPreCull); the
-        // parts are the last Record's.
+        // which is all the histories went by: a smear, or fresh grain, on them while moving. RTTEMPORAL, RTAOTEMPORAL,
+        // RTSUNTEMPORAL and RTLAMPTEMPORAL take a point within the held item's box (+ HandsMargin: the hands round it) back by
+        // its motion since the last frame (GiHeld), before the camera's. Set once a frame before all of them (GiRt).
         public static bool HandsMotion = true;
         public static float HandsMargin = 0.12f;   // m round the held item's bounds: the hands, the fingers round the grip
-        private static Char _ownChar;
 
-        // What your own character holds (its HandsController's object), or null: a light under it is your weapon light
-        // (GiLamps.CopyLamps), its shadows carried by the same motion (TraceSixProbes RTLAMPTEMPORAL, OwnLightWas).
-        internal static Transform OwnHeld()
-        {
-            EFT.Player p = _ownChar?.player;
-            if (p == null || !HandsMotion) return null;
-            try { GameObject g = p.HandsController != null ? p.HandsController.ControllerGameObject : null; return g != null ? g.transform : null; }
-            catch (Exception) { return null; }
-        }
+        // What your own character holds, or null: a light under it is your weapon light (GiLamps.CopyLamps), its shadows
+        // carried by the same motion (TraceSixProbes RTLAMPTEMPORAL, OwnLightWas).
+        internal static Transform OwnHeld() => HandsMotion ? GiHeld.Item : null;
 
         private static int _handsFrame = -10, _handsAnchor;
         private static Matrix4x4 _handsBefore;
@@ -1055,29 +1042,17 @@ namespace TraceSix.Source
             if (frame == _handsFrame) return;
             bool nextFrame = frame == _handsFrame + 1;
             _handsFrame = frame;
-            Renderer anchor = null;
-            float biggest = -1f;
-            Bounds box = default;
-            bool any = false;
-            Char c = _ownChar;
-            if (HandsMotion && c != null && c.player != null)
-                foreach (Part part in c.parts)
-                {
-                    Renderer r = part.r;
-                    if (!part.held || part.skin != null || r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
-                    Bounds b = r.bounds;
-                    if (any) box.Encapsulate(b); else { box = b; any = true; }
-                    float size = b.size.x * b.size.y * b.size.z;
-                    if (size > biggest) { biggest = size; anchor = r; }
-                }
-            int id = anchor != null ? anchor.GetInstanceID() : 0;
-            Matrix4x4 now = anchor != null ? anchor.transform.localToWorldMatrix : Matrix4x4.identity;
-            if (anchor != null && nextFrame && id == _handsAnchor)
+            bool there = HandsMotion && GiHeld.Look() && GiHeld.Has[0];
+            int id = there ? GiHeld.Id[0] : 0;
+            Matrix4x4 now = there ? GiHeld.Now[0] : Matrix4x4.identity;
+            if (there && nextFrame && id == _handsAnchor)
             {
                 Matrix4x4 back = _handsBefore * now.inverse;
                 for (int row = 0; row < 3; row++) _handsMove[row] = back.GetRow(row);
-                Vector3 e = box.extents + Vector3.one * Mathf.Max(HandsMargin, 0f);
-                Shader.SetGlobalVector(IdHandsC, box.center);
+                Vector3 c = now.MultiplyPoint3x4(GiHeld.BoxCentre), h = GiHeld.BoxHalf, e = Vector3.one * Mathf.Max(HandsMargin - GiHeld.ItemMargin, 0f);
+                for (int axis = 0; axis < 3; axis++)
+                    e[axis] += Mathf.Abs(now[axis, 0]) * h.x + Mathf.Abs(now[axis, 1]) * h.y + Mathf.Abs(now[axis, 2]) * h.z;
+                Shader.SetGlobalVector(IdHandsC, c);
                 Shader.SetGlobalVector(IdHandsE, new Vector4(e.x, e.y, e.z, 1f));
                 Shader.SetGlobalVectorArray(IdHandsMove, _handsMove);
             }
@@ -1092,7 +1067,6 @@ namespace TraceSix.Source
             Array.Clear(_movers, 0, MaxMovers);
             _moverCount = 0;
             _rootsBefore.Clear();
-            _ownChar = null;
             _handsAnchor = 0;
             _saidTaken = false;
             FreeOld(0, true);
