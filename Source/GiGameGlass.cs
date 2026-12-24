@@ -122,7 +122,7 @@ namespace TraceSix.Source
 
         // A texture's average colour: drawn small (the GPU takes the mip that fits) and read back. Once per material, at the read
         // of the map.
-        private static Color Average(Texture t)
+        internal static Color Average(Texture t)
         {
             const int size = 32;
             RenderTexture rt = RenderTexture.GetTemporary(size, size, 0, RenderTextureFormat.ARGB32);

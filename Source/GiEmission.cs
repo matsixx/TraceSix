@@ -88,6 +88,7 @@ namespace TraceSix.Source
             _reads.Clear();
             _readTime.Reset();
             _ready = false;
+            _groupStrips.Clear();
         }
 
         // At the raid's set-up, after GiLamps.Collect and before the meshes are read.
@@ -141,11 +142,17 @@ namespace TraceSix.Source
         // Bit i of a mesh's glow (Allowed): its material i gives light.
         internal static bool Bit(ulong glow, int i) => i < 64 && (glow >> i & 1UL) != 0;
 
+        // The LOD group being read: the materials its full detail has long thin strips of (its simpler levels go the same way).
+        private static readonly HashSet<Material> _groupStrips = new HashSet<Material>();
+        public static void NewGroup() => _groupStrips.Clear();
+
         // Which of a mesh's first count materials glow and give light, a bit each. note: count them for the raid's log
         // (the full-detail copy only - the simpler levels of its LOD group are the same thing).
-        public static ulong Allowed(MeshRenderer r, Mesh mesh, List<Material> mats, int count, Matrix4x4 l2w, bool fixture, bool note)
+        // strips: those lit as strips instead (GiStrings; mayStrip: it may be), not in the bits returned.
+        public static ulong Allowed(MeshRenderer r, Mesh mesh, List<Material> mats, int count, Matrix4x4 l2w, bool fixture, bool note, bool mayStrip, out ulong strips)
         {
             ulong bits = 0;
+            strips = 0;
             if (!Built || !_ready) return bits;
             for (int i = 0; i < count && i < mats.Count && i < 64; i++)
             {
@@ -153,7 +160,8 @@ namespace TraceSix.Source
                 if (g == null) continue;
                 Bounds b = VoxelScene.TransformBounds(r.isPartOfStaticBatch ? mesh.bounds : mesh.GetSubMesh(i).bounds, l2w);
                 bool ok = !fixture && !LitByOthers(r, mesh, i, g, b, l2w);
-                if (ok) bits |= 1UL << i;
+                if (ok && mayStrip && VoxelScene.Solid(mats[i]) && IsStrip(r, mesh, i, g, mats[i], b, l2w, note)) strips |= 1UL << i;
+                else if (ok) bits |= 1UL << i;
                 if (!note) continue;
                 Vector3 s = b.size;
                 var seen = new Seen
@@ -167,6 +175,53 @@ namespace TraceSix.Source
                 else { _nNear++; Keep(_left, seen); }
             }
             return bits;
+        }
+
+        // A long thin strip that glows - a line of light round a roof's edge: at least StripLong, and nearly all of its area in pieces
+        // under StripWide across. Rays and voxels meet one too seldom for a steady light: GiStrings lights the world from it.
+        public static float StripLong = 3f, StripWide = 0.06f, StripShare = 0.9f;
+        private static bool IsStrip(MeshRenderer r, Mesh mesh, int i, Glow g, Material mat, Bounds b, Matrix4x4 l2w, bool full)
+        {
+            if (!full && _groupStrips.Contains(mat)) return true;
+            if (!full && _groupStrips.Count == 0) return false;
+            Vector3 s = b.size;
+            if (Mathf.Max(s.x, Mathf.Max(s.y, s.z)) < StripLong || r.isPartOfStaticBatch || g.peak < 0.05f || g.col1 != Vector4.zero || g.col2 != Vector4.zero) return false;
+            if (mesh.GetSubMesh(i).indexCount > 6000) return false;
+            _readTime.Start();
+            try
+            {
+                if (!_reads.TryGetValue(mesh, out GiGlass.MeshRead mr)) _reads[mesh] = mr = GiGlass.ReadMesh(mesh);
+                if (!GiGlass.SubTriangles(mesh, i, mr, _sub, ref _whyUnread)) return false;
+                int n = _sub.Count / 3 * 3;
+                var w = new Vector3[n];
+                var verts = new int[n];
+                bool mirrored = l2w.determinant < 0f;
+                float thin = 0f, all = 0f;
+                for (int c = 0; c < n; c++)
+                {
+                    int from = mirrored && c % 3 > 0 ? c - c % 3 + 3 - c % 3 : c;   // (a mirrored one's triangles turned back round)
+                    verts[c] = _sub[from];
+                    if (verts[c] < 0 || verts[c] >= mr.v.Length) return false;
+                    w[c] = l2w.MultiplyPoint3x4(mr.v[verts[c]]);
+                }
+                for (int c = 0; c < n; c += 3)
+                {
+                    float twice = Vector3.Cross(w[c + 1] - w[c], w[c + 2] - w[c]).magnitude;
+                    float longest = Mathf.Sqrt(Mathf.Max((w[c + 1] - w[c]).sqrMagnitude, Mathf.Max((w[c + 2] - w[c + 1]).sqrMagnitude, (w[c] - w[c + 2]).sqrMagnitude)));
+                    float across = twice / Mathf.Max(longest, 1e-6f);
+                    all += twice;
+                    if (across < StripWide && longest > 8f * across) thin += twice;
+                }
+                if (all <= 0f || thin < StripShare * all) return false;
+                if (full)
+                {
+                    _groupStrips.Add(mat);
+                    GiStrings.Consider(mesh, mat, GiLampGroups.Of(r), w, verts, !r.enabled);
+                }
+                return true;
+            }
+            catch (System.Exception e) { _whyUnread = _whyUnread ?? e.GetType().Name + ": " + e.Message; return false; }
+            finally { _readTime.Stop(); }
         }
 
         // a box's largest face, m2

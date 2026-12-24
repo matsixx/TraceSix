@@ -29,6 +29,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -562,6 +563,12 @@ static int gRefreshes = 0;
 // would stall each time a door moved anywhere).
 static ComPtr<ID3D12Resource> gInstDef;
 static const int kMaxMoved = 4096;
+// The instances holding see-through glass in a top level of their own (t25), over the same bottom levels: the rays' looks for
+// glass (GlassThrough, GlassNearest) skip the rest of the map. Doors have glass too: refreshed when one of its instances moves.
+static ComPtr<ID3D12Resource> gGlassTlas, gGlassDef, gGlassUpd;
+static D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS gGlassIn = {};
+static std::unordered_map<int, int> gGlassSlot;         // a slot in gInstDef -> its slot in gGlassDef
+static std::atomic<int> gGlassWhole{0};                 // 1: the looks go through the whole map's top level (SixBench)
 static ComPtr<ID3D12Resource> gInstUp[8];
 // "Tree Wind": the trees near you bent per vertex by the game's own wind. C# marks the swaying trees' meshes before
 // the build (RtSetWindMeshes: where each one's normal, uv0-uv2 and colour sit in its position stream, its listed submeshes'
@@ -620,6 +627,7 @@ static void DropScene()
     gTlas.Reset(); gInstBuf.Reset(); gBlasPools.clear(); gPos.Reset(); gIdx.Reset(); gGeoBuf.Reset();
     gUV.Reset(); gTileBuf.Reset(); gCol.Reset(); gAtlasTex = SharedTex{}; gAtlasLowTex = SharedTex{}; gMatTile = gMatCols = gMatTiles = 0; gDescDirty = true;
     gTlasUpd.Reset(); gInstSlot.clear(); gRefreshes = 0; gInstDef.Reset();
+    gGlassTlas.Reset(); gGlassDef.Reset(); gGlassUpd.Reset(); gGlassSlot.clear();
     for (auto& u : gInstUp) u.Reset();
     gWindMeshes.clear(); gInstMeshOf.clear(); gWindAttr.Reset(); gWindLogged = false;
     for (auto& w : gWindSlot) w = WindSlot{};
@@ -1280,6 +1288,10 @@ static void BuildScene()
         id.push_back(d);
     }
     if (id.empty()) { Log("[TraceSixRT] no instances to place"); gStatus = RT_BUILD_FAILED; DropScene(); return; }
+    std::vector<D3D12_RAYTRACING_INSTANCE_DESC> glassId;
+    gGlassSlot.clear();
+    for (size_t i = 0; i < id.size(); i++)
+        if (id[i].InstanceMask & 0x10) { gGlassSlot[(int)i] = (int)glassId.size(); glassId.push_back(id[i]); }
     gInstBuf = MakeBuffer(id.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     gInstDef = MakeBuffer(id.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
     if (!gInstBuf || !gInstDef) { gStatus = RT_BUILD_FAILED; DropScene(); return; }
@@ -1302,6 +1314,28 @@ static void BuildScene()
     gTlasIn = tin;
     ComPtr<ID3D12Resource> tscratch = MakeBuffer(tp.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     if (!gTlas || !tscratch) { gStatus = RT_BUILD_FAILED; DropScene(); return; }
+    // the glass's own top level (none in the map: an empty one, which every ray misses at once)
+    const UINT64 glassBytes = std::max<size_t>(glassId.size(), 1) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+    ComPtr<ID3D12Resource> glassUp = MakeBuffer(glassBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    gGlassDef = MakeBuffer(glassBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+    ComPtr<ID3D12Resource> glassScratch;
+    if (glassUp && gGlassDef)
+    {
+        void* p = nullptr;
+        glassUp->Map(0, nullptr, &p);
+        if (!glassId.empty()) memcpy(p, glassId.data(), glassId.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+        glassUp->Unmap(0, nullptr);
+        gGlassIn = tin;
+        gGlassIn.NumDescs = (UINT)glassId.size();
+        gGlassIn.InstanceDescs = gGlassDef->GetGPUVirtualAddress();
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO gp = {};
+        g12->GetRaytracingAccelerationStructurePrebuildInfo(&gGlassIn, &gp);
+        gGlassTlas = MakeBuffer(std::max<UINT64>(gp.ResultDataMaxSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        gGlassUpd = MakeBuffer(std::max<UINT64>(gp.UpdateScratchDataSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        glassScratch = MakeBuffer(std::max<UINT64>(gp.ScratchDataSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    }
+    const bool glassOwn = gGlassTlas && gGlassUpd && glassScratch;
+    if (!glassOwn) { gGlassTlas.Reset(); gGlassSlot.clear(); }   // (the looks for glass then go through the whole map's, by its mask)
     BeginBuildList();
     gBuildList->CopyBufferRegion(gInstDef.Get(), 0, gInstBuf.Get(), 0, id.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
     {
@@ -1315,6 +1349,19 @@ static void BuildScene()
     tb.ScratchAccelerationStructureData = tscratch->GetGPUVirtualAddress();
     gBuildList->BuildRaytracingAccelerationStructure(&tb, 0, nullptr);
     UavBarrier(gBuildList.Get(), gTlas.Get());
+    if (glassOwn)
+    {
+        gBuildList->CopyBufferRegion(gGlassDef.Get(), 0, glassUp.Get(), 0, glassBytes);
+        D3D12_RESOURCE_BARRIER ib;
+        Transition(gGlassDef.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ib);
+        gBuildList->ResourceBarrier(1, &ib);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC gb = {};
+        gb.Inputs = gGlassIn;
+        gb.DestAccelerationStructureData = gGlassTlas->GetGPUVirtualAddress();
+        gb.ScratchAccelerationStructureData = glassScratch->GetGPUVirtualAddress();
+        gBuildList->BuildRaytracingAccelerationStructure(&gb, 0, nullptr);
+        UavBarrier(gBuildList.Get(), gGlassTlas.Get());
+    }
     if (!SubmitBuildListAndWait()) return;
     double tTlas = NowMs();
     size_t instBytes = id.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
@@ -1335,6 +1382,7 @@ static void BuildScene()
     Name(gPos.Get(), L"TraceSix positions");
     Name(gIdx.Get(), L"TraceSix indices");
     Name(gTlas.Get(), L"TraceSix top level");
+    Name(gGlassTlas.Get(), L"TraceSix glass top level");
     Name(gInstBuf.Get(), L"TraceSix instances");
     Name(gGeoBuf.Get(), L"TraceSix geometry rows");
     Name(gUV.Get(), L"TraceSix texture coordinates");
@@ -1352,6 +1400,8 @@ static void BuildScene()
         posBytes * mb, idxBytes * mb, compactTotal * mb, poolTotal * mb, peakPool * mb, tp.ResultDataMaxSizeInBytes * mb, id.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * mb,
         tTlas - t0, tRead - t0, bytesRead * mb, batches, tWait, tBuild, tCompact, tTlas - tBlas);
     (void)instBytes;
+    if (glassOwn) Log("[TraceSixRT] See-through glass: %d of the placed meshes hold some; the rays look for it in a top level of their own.", (int)glassId.size());
+    else Log("[TraceSixRT] See-through glass: no top level of its own could be made; the rays look for it in the whole map's.");
     UploadMaterials(uvBytes, colBytes);
     double vramAfter = 0.0, vramBudget2 = 0.0, vramSys2 = 0.0;
     if (vramRead && VramNow(vramAfter, vramBudget2, vramSys2))
@@ -1621,8 +1671,8 @@ static void DropPipeline()
 // t19 the picture's lamp shadow rays , u12 the sun rays' glass colour ),
 // t3 the geometry table, t4 the indices, t5 the positions, t13 the tile table, t16 the texture coordinates (buffers as
 // root views; t18 the vertex colours too), t6 the lamps, b0 the constants, s0 a bilinear clamped sampler; the characters:
-// t20 their meshes, t21 their skinned positions, t22 their geometry table, t23 their top level, t24 their textures. CSMain, CSAo, CSRefl
-// and CSSun share it.
+// t20 their meshes, t21 their skinned positions, t22 their geometry table, t23 their top level, t24 their textures; t25 the glass's
+// top level. CSMain, CSAo, CSRefl and CSSun share it.
 static bool EnsurePipeline()
 {
     if (gPso) return true;
@@ -1652,7 +1702,7 @@ static bool EnsurePipeline()
     r[11].OffsetInDescriptorsFromTableStart = 14 + kOut + kReflOut;
     r[12].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r[12].NumDescriptors = 1; r[12].BaseShaderRegister = 12;
     r[12].OffsetInDescriptorsFromTableStart = 15 + kOut + kReflOut;
-    D3D12_ROOT_PARAMETER p[15] = {};
+    D3D12_ROOT_PARAMETER p[16] = {};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[0].Descriptor.ShaderRegister = 0;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[1].DescriptorTable.NumDescriptorRanges = 13; p[1].DescriptorTable.pDescriptorRanges = r;
     p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[2].Descriptor.ShaderRegister = 3;
@@ -1663,7 +1713,7 @@ static bool EnsurePipeline()
     p[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[7].Descriptor.ShaderRegister = 13;
     p[8].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[8].Descriptor.ShaderRegister = 16;
     p[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[9].Descriptor.ShaderRegister = 18;
-    for (int k = 0; k < 5; k++) { p[10 + k].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[10 + k].Descriptor.ShaderRegister = 20 + k; }
+    for (int k = 0; k < 6; k++) { p[10 + k].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[10 + k].Descriptor.ShaderRegister = 20 + k; }
     D3D12_STATIC_SAMPLER_DESC ss = {};
     ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -1671,7 +1721,7 @@ static bool EnsurePipeline()
     ss.ShaderRegister = 0;
     ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC rs = {};
-    rs.NumParameters = 15; rs.pParameters = p;
+    rs.NumParameters = 16; rs.pParameters = p;
     rs.NumStaticSamplers = 1; rs.pStaticSamplers = &ss;
     ComPtr<ID3DBlob> blob, err;
     if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) ||
@@ -2063,6 +2113,12 @@ static void BindDynamic(ID3D12GraphicsCommandList4* L)
     L->SetComputeRootShaderResourceView(12, geo);
     L->SetComputeRootShaderResourceView(13, gDynTlas ? gDynTlas->GetGPUVirtualAddress() : gTlas->GetGPUVirtualAddress());
     L->SetComputeRootShaderResourceView(14, gDynAtlasBuf ? gDynAtlasBuf->GetGPUVirtualAddress() : geo);
+}
+
+// Root parameter 15 (t25): what the looks for glass go through.
+static void BindGlass(ID3D12GraphicsCommandList4* L)
+{
+    L->SetComputeRootShaderResourceView(15, (gGlassTlas && !gGlassWhole.load() ? gGlassTlas : gTlas)->GetGPUVirtualAddress());
 }
 
 // A buffer at least `need` bytes (grown by half again; the old one retired).
@@ -2897,6 +2953,27 @@ static void TakeMoved(std::vector<std::pair<int, std::array<float, 12>>>& moved)
     }
 }
 
+// The glass's top level after some of its instances moved (their transforms: rows of ring slot `ring`'s upload buffer).
+static void RefreshGlass(ID3D12GraphicsCommandList4* L, int ring, const std::vector<std::pair<int, int>>& moved)
+{
+    D3D12_RESOURCE_BARRIER ib;
+    Transition(gGlassDef.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST, ib);
+    L->ResourceBarrier(1, &ib);
+    for (const auto& mv : moved)
+        L->CopyBufferRegion(gGlassDef.Get(), (UINT64)mv.first * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), gInstUp[ring].Get(), 48 * (UINT64)mv.second, 48);
+    Transition(gGlassDef.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ib);
+    L->ResourceBarrier(1, &ib);
+    UavBarrier(L, gGlassTlas.Get());   // (the traces before it read it)
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC gb = {};
+    gb.Inputs = gGlassIn;
+    gb.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    gb.SourceAccelerationStructureData = gGlassTlas->GetGPUVirtualAddress();
+    gb.DestAccelerationStructureData = gGlassTlas->GetGPUVirtualAddress();
+    gb.ScratchAccelerationStructureData = gGlassUpd->GetGPUVirtualAddress();
+    L->BuildRaytracingAccelerationStructure(&gb, 0, nullptr);
+    UavBarrier(L, gGlassTlas.Get());
+}
+
 // Their transforms into the instance buffer (on the GPU, from ring slot `ring`'s upload buffer, free again by then), the trees'
 // wind (WindStep), then the top level refreshed in place - the triangles stay, only where they are placed changes.
 static void RefreshTop(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineState* pso, const std::vector<std::pair<int, std::array<float, 12>>>& moved)
@@ -2913,18 +2990,22 @@ static void RefreshTop(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineSt
             Transition(gInstDef.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST, ib);
             L->ResourceBarrier(1, &ib);
             int k = 0;
+            std::vector<std::pair<int, int>> glassMoved;   // (slot in gGlassDef, row in the upload buffer)
             for (const auto& mv : moved)
             {
                 int slot2 = mv.first >= 0 && mv.first < (int)gInstSlot.size() ? gInstSlot[mv.first] : -1;
                 if (slot2 < 0) continue;
                 memcpy(up + 48 * k, mv.second.data(), 48);
                 L->CopyBufferRegion(gInstDef.Get(), (UINT64)slot2 * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), gInstUp[ring].Get(), 48 * (UINT64)k, 48);
+                auto gl = gGlassSlot.find(slot2);
+                if (gl != gGlassSlot.end()) glassMoved.emplace_back(gl->second, k);
                 k++;
             }
             gInstUp[ring]->Unmap(0, nullptr);
             Transition(gInstDef.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ib);
             L->ResourceBarrier(1, &ib);
             refresh = refresh || k > 0;
+            if (!glassMoved.empty() && gGlassTlas) RefreshGlass(L, ring, glassMoved);
         }
     }
     if (refresh)
@@ -3243,6 +3324,7 @@ static void Issue(int slot)
         L->SetComputeRootShaderResourceView(8, (gUV ? gUV : gPos)->GetGPUVirtualAddress());
         L->SetComputeRootShaderResourceView(9, (gCol ? gCol : gPos)->GetGPUVirtualAddress());
         BindDynamic(L);
+        BindGlass(L);
     };
     // (the atlases: read by every list; shared textures go back to COMMON at the end of each)
     auto atlasRead = [&](D3D12_RESOURCE_BARRIER* bb, int& nn, bool toRead)
@@ -3655,6 +3737,7 @@ static int ExtraRun(int x, const ExtraGo& g)
     L->SetComputeRootShaderResourceView(8, (gUV ? gUV : gPos)->GetGPUVirtualAddress());
     L->SetComputeRootShaderResourceView(9, (gCol ? gCol : gPos)->GetGPUVirtualAddress());
     BindDynamic(L);
+    BindGlass(L);
     L->EndQuery(X.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * ring);
     // (the light set with "Half-Rate Tracing", c[18]: this frame's half of the checkerboard, as the main trace)
     UINT gx = light && c[18] > 0.5f ? (X.out[0].w + 1) / 2 : X.out[0].w;
@@ -3845,7 +3928,9 @@ static void __stdcall OnRenderEvent(int eventId)
 RT_EXPORT void* RtGetRenderEventFunc() { return (void*)&OnRenderEvent; }
 // What the C# side must match (GiRt.ApiVersion): raised whenever an export's arguments or an event's meaning change.
 // An older DLL has no such export: GiRt finds that and leaves the ray tracing off.
-RT_EXPORT int RtApiVersion() { return 34; }
+RT_EXPORT int RtApiVersion() { return 35; }
+// 1: the looks for glass go through the whole map's top level instead of the glass's own (SixBench's comparison)
+RT_EXPORT void RtGlassWhole(int on) { gGlassWhole.store(on); }
 RT_EXPORT void RtSetVerbose(int on) { gVerbose = on; }
 
 // "Trace Non-Static Objects". The character meshes' epoch: raised when they are dropped (a new scene, the raid's end):

@@ -93,7 +93,7 @@ namespace TraceSix.Source
                 Plugin.MyLog.LogError("[TraceSix] The voxelize shader is not supported on this GPU.");
                 Voxelize = null;
             }
-            if (Probes != null && Probes.FindPropertyIndex("_GISixProbesV156") < 0)
+            if (Probes != null && Probes.FindPropertyIndex("_GISixProbesV157") < 0)
             {
                 Plugin.MyLog.LogError("[TraceSix] The tracesix bundle's probe shader is older than this DLL. Reinstall the whole BepInEx/plugins/TraceSix folder.");
                 Probes = null;

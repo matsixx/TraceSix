@@ -60,6 +60,7 @@ namespace TraceSix.Source
             public int index;        // its place in _cands and _boxes
             public MeshRenderer r;   // its renderer: "Sun Shadow Mode" = RayTracedWorld switches its game shadow off
             public ulong glow;       // bit i: its material i glows and gives light (GiEmission.Allowed)
+            public ulong strip;      // ... glows and gives light as a strip (GiStrings): only reflections see its glow
             public int group;        // ... while this group of the game's is switched on (GiLampGroups)
         }
 
@@ -170,6 +171,7 @@ namespace TraceSix.Source
         private static int _layerCulling = -2, _layerHighPoly = -2, _layerSky = -2;
         private static int _nHighPoly;       // meshes taken from the 'HighPolyCollider' layer
         private static int _nCullIn, _nStandIn;   // taken from the 'CullingMask' layer / left out there as far-view stand-ins
+        private static int _nFromElsewhere;       // left out: untextured pieces the game shows only from elsewhere (GiCulling)
         private static int _layerLowPoly = -2, _layerClearCollider = -2, _nDrawnOnly;   // the collision layers' drawn meshes
         private static readonly HashSet<int> _standIns = new HashSet<int>();
         // What the collection kept and dropped, for the log.
@@ -268,6 +270,7 @@ namespace TraceSix.Source
             GiSunWorld.Forget(true);   // (its list is of these meshes)
             GiCloth.Clear();
             GiStrings.Reset();
+            GiCulling.DropZones();
             GiGameGlass.Clear();   // the game's coloured glass: the setting read for the raid
             GiRtGameGlassRefl.Clear();
             _cands.Clear();
@@ -292,7 +295,7 @@ namespace TraceSix.Source
             _nPlain = _nPaint = _nDecal = _nUntexturedMeshes = _nGlass = _nCullLayer = _nCullLayerTextured = _nGlowPlain = _nTintOnly = 0;
             _tintOnlyShaders.Clear();
             _nCulledIn = 0;
-            _nHighPoly = _nCullIn = _nStandIn = _nDrawnOnly = 0;
+            _nHighPoly = _nCullIn = _nStandIn = _nDrawnOnly = _nFromElsewhere = 0;
             _standIns.Clear();
             _untexturedShaders.Clear();
             _cullLayerShaders.Clear();
@@ -320,10 +323,10 @@ namespace TraceSix.Source
 
         // The hardware ray tracing test (GiRt): every full-detail mesh where it is now, with its solid submeshes
         // (the ones voxelised; null = not a solid surface), and whether it is part of a lamp's own fixture.
-        internal static void EachNear(System.Action<Mesh, Matrix4x4, Material[], Material[], bool, Transform, MeshRenderer, ulong> each)
+        internal static void EachNear(System.Action<Mesh, Matrix4x4, Material[], Material[], bool, Transform, MeshRenderer, ulong, ulong> each)
         {
             foreach (Cand k in _cands)
-                if (k.near && k.mesh != null) each(k.mesh, k.door != null ? k.door.localToWorldMatrix : k.l2w, k.src, k.glass, k.fixture, k.door, k.r, k.glow);
+                if (k.near && k.mesh != null) each(k.mesh, k.door != null ? k.door.localToWorldMatrix : k.l2w, k.src, k.glass, k.fixture, k.door, k.r, k.glow, k.strip);
         }
 
         // A group was switched on or off (GiLampGroups): the volumes its glowing meshes are in are built anew.
@@ -392,6 +395,7 @@ namespace TraceSix.Source
             var lodManaged = new HashSet<int>();
             var mats = new List<Material>();
             int n = 0, groups = 0;
+            GiEventScreens.Moved = 0;
             foreach (LODGroup g in Resources.FindObjectsOfTypeAll<LODGroup>())
             {
                 if (++n % 1500 == 0) { GiStartup.Note("reading the map's meshes (LOD groups)"); yield return null; }
@@ -399,6 +403,7 @@ namespace TraceSix.Source
                 LOD[] lods = g.GetLODs();
                 if (lods.Length == 0) continue;
                 groups++;
+                GiEmission.NewGroup();
                 int far = lods.Length >= 3 && !GiConfig.CoarseFull.Value ? 1 : 0;
                 for (int l = 0; l < lods.Length; l++)
                 {
@@ -417,10 +422,14 @@ namespace TraceSix.Source
             {
                 if (++n % 4000 == 0) { GiStartup.Note("reading the map's meshes (the rest)"); yield return null; }
                 if (r == null || lodManaged.Contains(r.GetInstanceID())) continue;
+                GiEmission.NewGroup();
                 Add(r, mats, true, true, -1);
             }
             _collected = true;
             _collecting = false;
+            GiCulling.DropZones();
+            if (GiEventScreens.Moved > 0)
+                Plugin.LogDetail("[TraceSix] Event screens: " + GiEventScreens.Moved + " glowing pictures moved ahead of their monitors.");
             Plugin.LogDetail("[TraceSix] Doors: " + doorCount + " found; " + _doors.Count + " of their meshes are voxelised where the door is at the time, not where it was at raid start.");
             Plugin.LogDetail("[TraceSix] Lamp fixtures: " + _lampFixtures + " of the game's lamps have meshes of their own (" + _lampIds.Count + " meshes); "
                 + (GiConfig.LampFixtures.Value ? "they are IN the voxel world (Lamp Fixtures In The Voxel World is on)."
@@ -435,6 +444,7 @@ namespace TraceSix.Source
                 + "CullingMask' layer: " + _nCullLayer + " meshes, " + _nCullLayerTextured + " textured [" + Top(_cullLayerShaders, 6) + "]; "
                 + (GiConfig.CullLayer.Value ? _nCullIn + " of them voxelised" : "none voxelised (Voxelise Culling-Layer Geometry is off)")
                 + ", " + _nStandIn + " left out as far-view stand-ins (" + _standIns.Count + " such meshes in the map), "
+                + _nFromElsewhere + " untextured pieces left out that the game shows only from elsewhere (a fake roof over the skylights), "
                 + _nReplacedRoads + " left out as roads the game draws as generated pieces (" + _replacedRoads.Count + " such roads in the map).");
             GiCloth.Report();
             GiStrings.Build();
@@ -579,18 +589,19 @@ namespace TraceSix.Source
             Mesh mesh = mf != null ? mf.sharedMesh : null;
             if (mesh == null) return;
             r.GetSharedMaterials(mats);
+            GiEventScreens.Consider(r, mesh, mats);    // before its place is read
             int count = Mathf.Min(mats.Count, mesh.subMeshCount);
             // From the mesh, not Renderer.bounds: a renderer the culling has switched off may not report them.
             Matrix4x4 l2w = r.localToWorldMatrix;
             Bounds b = TransformBounds(mesh.bounds, l2w);
-            // its glowing materials give light: not a lamp's own fixture, no game light on it (GiEmission)
             bool isFixture = _lampIds.Contains(r.GetInstanceID());
-            ulong glow = GiEmission.Allowed(r, mesh, mats, count, l2w, isFixture, near);
-            int group = GiLampGroups.Of(r);
             // drawn = seen in the picture: not a shadow-only caster, and enabled (or disabled only by the game's culling).
             // The enabled test IS needed: without it ~950 never-drawn textureless meshes went into the ray-traced scene and the
             // view rays hit them where nothing is seen.
             bool drawn = r.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly && (r.enabled || GiCulling.Culls(r));
+            // its glowing materials give light: not a lamp's own fixture, no game light on it (GiEmission); strip: as strips, not from here
+            ulong glow = GiEmission.Allowed(r, mesh, mats, count, l2w, isFixture, near, r.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly && GiStrings.TakesStrips && !_doorIds.Contains(r.GetInstanceID()), out ulong strip);
+            int group = GiLampGroups.Of(r);
             if (drawnOnly && (!drawn || r.shadowCastingMode == UnityEngine.Rendering.ShadowCastingMode.Off)) return;
             Material[] src = null, glass = null;
             for (int i = 0; i < count; i++)
@@ -608,8 +619,13 @@ namespace TraceSix.Source
                 }
                 int kind = Kind(mats[i]);
                 if (drawnOnly && kind == 0 && !Textured(mats[i])) continue;
-                if (kind == 0 && GiEmission.Bit(glow, i))
+                if (kind == 0 && GiEmission.Bit(glow | strip, i))
                     _nGlowPlain++;   // no colour texture, but it glows: taken (its colour = its tint)
+                else if (kind == 0 && drawn && GiCulling.OnlyFromElsewhere(r, b))
+                {
+                    _nFromElsewhere++;
+                    continue;
+                }
                 else if (kind == 0 && drawn)
                 {
                     // No colour texture but drawn: a real surface coloured by its tint alone - Ground Zero's glass-facade
@@ -635,7 +651,7 @@ namespace TraceSix.Source
             float ext = Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z));
             if (ext < 0.25f && count == 1 && src[0] != null) GiStrings.Consider(r, mesh, src[0], l2w, b, isFixture, near, !GiEmission.Bit(glow, 0), group);
             if (ext < 0.25f || ext > 3000f) return;
-            var cand = new Cand { mesh = mesh, l2w = l2w, bounds = b, ext = ext, src = src, glass = glass, near = near, far = far, lod = lod, fixture = isFixture, r = r, glow = glow, group = glow != 0 ? group : 0 };
+            var cand = new Cand { mesh = mesh, l2w = l2w, bounds = b, ext = ext, src = src, glass = glass, near = near, far = far, lod = lod, fixture = isFixture, r = r, glow = glow, strip = strip, group = glow != 0 ? group : 0 };
             if (drawn) GiCloth.Consider(r, src);   // the cloth that glows where the sun comes through
             _cands.Add(cand);
             if (layer == _layerHighPoly) _nHighPoly++;
@@ -655,7 +671,7 @@ namespace TraceSix.Source
         // Opaque and cutout surfaces. Not the game's shadow-caster proxies (no colour, they sit inside the
         // visible mesh), decals, particles, or glass. Glass is caught by material name as well as by queue:
         // FogSix moves the game's opaque-shader window glass into the opaque queue.
-        private static bool Solid(Material m)
+        internal static bool Solid(Material m)
         {
             if (m == null || m.shader == null || m.renderQueue >= 2500) return false;
             int id = m.shader.GetInstanceID();

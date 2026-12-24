@@ -308,7 +308,7 @@ namespace TraceSix.Source
             var taken = new HashSet<int>();
             int inScene = 0, lower = 0, proxies = 0, standIns = 0;
             // the meshes in the ray-traced scene
-            VoxelScene.EachNear((mesh, l2w, src, glass, fixture, door, r, glow) =>
+            VoxelScene.EachNear((mesh, l2w, src, glass, fixture, door, r, glow, strip) =>
             {
                 if (r == null) return;
                 int id = r.GetInstanceID();

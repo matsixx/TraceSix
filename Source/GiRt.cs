@@ -31,10 +31,11 @@ namespace TraceSix.Source
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern int RtStatus();
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern int RtApiVersion();
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtSetVerbose(int on);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern void RtGlassWhole(int on);
         // The native exports this DLL calls, as they are now: a TraceSixRT.dll left over from an older build would read
         // the arguments wrongly (a pointer taken for a count), so one that does not say this number is not used.
-        private const int ApiVersion = 34;   // the native side's RtApiVersion (GISixRT.cpp): raised whenever an export's arguments change
-        private const int TileFloats = 12;   // per atlas tile in the table: tiling / offset; cutoff, alpha-tested, painted, glass; glow tile, glow strength, 0, 0
+        private const int ApiVersion = 35;   // the native side's RtApiVersion (GISixRT.cpp): raised whenever an export's arguments change
+        private const int TileFloats = 12;   // per atlas tile in the table: tiling / offset; cutoff, alpha-tested, painted, glass; glow tile, glow strength, 1 = a strip's (only reflections see it), 0
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] private static extern int RtSceneReady();
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         private static extern void RtSetScene(MeshDesc[] meshes, int meshCount, int[] subs, int subCount, int[] instMesh, float[] instMat, int[] instFlags, int instCount);
@@ -73,7 +74,7 @@ namespace TraceSix.Source
         // _Color alone), 0..2 = a painted material's layer _MainTexN x _ColorN.
         // glass: see-through, tints the sun. layer -2 = the material's GLOW tile (GiEmission; RTGLOWTILE);
         // glow1 = on a colour tile, its glow tile + 1 (0 = it does not glow)
-        private struct TileSrc { public Material mat; public int layer; public bool glass, game, cloth; public int glow1; }
+        private struct TileSrc { public Material mat; public int layer; public bool glass, game, cloth, strip; public int glow1; }
 
         private static bool _tried, _loaded, _ready, _building, _saidStatus;
         private static IntPtr _func;
@@ -171,6 +172,7 @@ namespace TraceSix.Source
 
         // Every frame from GiRaid.Update. raid = the raid's id (0 = none), worldRead = its meshes have been listed.
         private static int _saidVrSkip, _verbose;   // (_verbose: what the native side was last told; it starts at 0)
+        private static bool _glassWhole;   // the same, for GiTest.RtGlassWhole
         public static void Tick(MonoBehaviour host, int raid, bool worldRead)
         {
             _raid = raid;
@@ -180,6 +182,7 @@ namespace TraceSix.Source
                 // the native side's every-300-frames GPU time / video memory lines: only with Debug Log
                 int verbose = GiConfig.DebugLog.Value ? 1 : 0;
                 if (verbose != _verbose) { _verbose = verbose; RtSetVerbose(verbose); }
+                if (GiTest.RtGlassWhole != _glassWhole) { _glassWhole = GiTest.RtGlassWhole; RtGlassWhole(_glassWhole ? 1 : 0); }
                 Drain();
                 // (_builtFor: a scene let go of mid-raid still reads ready until the render thread has dropped it)
                 _ready = _builtFor != 0 && RtSceneReady() != 0;
@@ -702,6 +705,7 @@ namespace TraceSix.Source
                 GiEmission.Glow gl = gt >= 0 && gt < count ? GiEmission.Of(src) : null;
                 data[f + 8] = gl != null ? gt : -1f;
                 data[f + 9] = gl != null ? gl.peak : 0f;
+                data[f + 10] = gl != null && mats[t].strip ? 1f : 0f;
                 // glass (never glows): yzw = its specular colour - the green the game gives the glass, taken into its hue as the
                 // picture's glass takes it (GlassThrough)
                 if (glassTile && src != null)
@@ -810,15 +814,16 @@ namespace TraceSix.Source
             int painted = 0, glowTiles = 0;
             // glow: the copy that glows (a glow tile of its own after its colour tile); the same material on a mesh
             // beside a lamp or in a fixture takes the copy that does not - a tile entry of its own, a variant where it differs
-            int TileFor(Material mat, bool glow)
+            // strip: its glow is lit by GiStrings - its tile is the reflections' only
+            int TileFor(Material mat, bool glow, bool strip)
             {
                 if (!textures || mat == null) return -1;
                 int kind = VoxelScene.ColourKind(mat);   // (0 tint only, 1 _MainTex, 2 three painted layers; 3 decals: left out)
                 if (kind != 0 && kind != 1 && kind != 2) return -1;
                 bool game = GiGameGlass.Takes(mat);   // the game's coloured glass: see-through like ours
                 bool isGlass = game || GiGlass.IsGlass(mat);
-                bool glows = glow && kind != 2 && !isGlass && GiEmission.Of(mat) != null;
-                long key = (long)mat.GetInstanceID() * 2 + (glows ? 1 : 0);
+                bool glows = (glow || strip) && kind != 2 && !isGlass && GiEmission.Of(mat) != null;
+                long key = (long)mat.GetInstanceID() * 4 + (!glows ? 0 : strip ? 2 : 1);
                 if (tileIndex.TryGetValue(key, out int t)) return t;
                 t = tileMats.Count;
                 tileIndex[key] = t;
@@ -830,7 +835,7 @@ namespace TraceSix.Source
                 else
                 {
                     tileMats.Add(new TileSrc { mat = mat, layer = -1, glass = isGlass, game = game, cloth = !isGlass && GiCloth.IsCloth(mat),
-                                               glow1 = glows ? t + 2 : 0 });
+                                               glow1 = glows ? t + 2 : 0, strip = glows && strip });
                     if (glows) { tileMats.Add(new TileSrc { mat = mat, layer = -2 }); glowTiles++; }
                 }
                 return t;
@@ -858,7 +863,7 @@ namespace TraceSix.Source
                 if (src != null && k < src.Length && src[k] != null) return src[k];
                 return textures && glass != null && k < glass.Length ? glass[k] : null;
             }
-            void Place(Mesh mesh, Matrix4x4 l2w, Material[] src, Material[] glass, bool fixture, Transform door, MeshRenderer rend, ulong glow)
+            void Place(Mesh mesh, Matrix4x4 l2w, Material[] src, Material[] glass, bool fixture, Transform door, MeshRenderer rend, ulong glow, ulong strip)
             {
                 if (door != null) _doors.Add(new DoorPart { index = instMesh.Count, t = door, sent = l2w });
                 else GiRtTrees.Consider(instMesh.Count, rend, mesh, l2w);
@@ -878,7 +883,7 @@ namespace TraceSix.Source
                         Material e = Part(src, glass, k);
                         bool g = e != null && src[k] == null;
                         cut[i][k] = g || (e != null && VoxelScene.Cutout(e));
-                        tileOf[i][k] = TileFor(e, GiEmission.Bit(glow, k));
+                        tileOf[i][k] = TileFor(e, GiEmission.Bit(glow, k), GiEmission.Bit(strip, k));
                         took.Append(k > 0 ? ", " : "").Append(e != null ? e.name + " #" + e.GetInstanceID() + (g ? " GLASS" : "") : "none")
                             .Append(" (tile ").Append(tileOf[i][k]).Append(')');
                     }
@@ -909,7 +914,7 @@ namespace TraceSix.Source
                     for (int k = 0; k < src.Length && k < mesh.subMeshCount; k++)
                     {
                         Material e = Part(src, glass, k);
-                        int t = e != null ? TileFor(e, GiEmission.Bit(glow, k)) : -1;
+                        int t = e != null ? TileFor(e, GiEmission.Bit(glow, k), GiEmission.Bit(strip, k)) : -1;
                         if (mine == null && t != tileOf[i][k]) mine = (int[])tileOf[i].Clone();
                         if (mine != null) mine[k] = t;
                     }
@@ -930,14 +935,14 @@ namespace TraceSix.Source
                 for (int r = 0; r < 3; r++)
                     for (int c = 0; c < 4; c++) instMat.Add(l2w[r, c]);
             }
-            VoxelScene.EachNear((mesh, l2w, src, glass, fixture, door, rend, glow) =>
+            VoxelScene.EachNear((mesh, l2w, src, glass, fixture, door, rend, glow, strip) =>
             {
-                int group = glow != 0 && door == null ? GiLampGroups.Of(rend) : 0;
-                if (group == 0) { Place(mesh, l2w, src, glass, fixture, door, rend, glow); return; }
+                int group = (glow | strip) != 0 && door == null ? GiLampGroups.Of(rend) : 0;
+                if (group == 0) { Place(mesh, l2w, src, glass, fixture, door, rend, glow, strip); return; }
                 bool on = GiLampGroups.On(group);
                 _switched.Add(new SwitchedPart { lit = instMesh.Count, dark = instMesh.Count + 1, group = group, on = on, at = l2w });
-                Place(mesh, on ? l2w : FarBelow * l2w, src, glass, fixture, null, null, glow);
-                Place(mesh, on ? FarBelow * l2w : l2w, src, glass, fixture, null, null, 0UL);
+                Place(mesh, on ? l2w : FarBelow * l2w, src, glass, fixture, null, null, glow, strip);
+                Place(mesh, on ? FarBelow * l2w : l2w, src, glass, fixture, null, null, 0UL, 0UL);
             });
             if (_switched.Count > 0) Plugin.LogDetail("[TraceSix] Ray tracing: " + _switched.Count + " glowing meshes the game switches are in the scene lit and unlit.");
             GlassParts = glassParts;
@@ -956,7 +961,7 @@ namespace TraceSix.Source
                     Mesh tm = TerrainMesh(t, out int tris);
                     _terrain.Add(tm);
                     terrainTris += tris;
-                    Place(tm, Matrix4x4.Translate(t.transform.position), null, null, false, null, null, 0UL);
+                    Place(tm, Matrix4x4.Translate(t.transform.position), null, null, false, null, null, 0UL, 0UL);
                 }
                 catch (Exception e) { Plugin.MyLog.LogWarning("[TraceSix] Ray tracing: terrain '" + t.name + "' could not be made into triangles: " + e.GetType().Name + ": " + e.Message); }
             }
@@ -1301,6 +1306,7 @@ namespace TraceSix.Source
             int at = System.Array.IndexOf(SpotTurns[step - 1], turn);
             return new Vector2Int(at % step, at / step);
         }
+        private static readonly int IdNoFarHold = Shader.PropertyToID("_GiRtNoFarHold");
         private static readonly int IdStabRef = Shader.PropertyToID("_GiRtStabRef"), IdStabHist = Shader.PropertyToID("_GiRtStabHist"),
             IdStab = Shader.PropertyToID("_GiRtStab");
         // "Voxel Light For New Pixels" (RTTEMPORAL): how many frames the voxel light counts as for a pixel with no history
@@ -2368,6 +2374,7 @@ namespace TraceSix.Source
             }
             // a traced pixel's size per metre of distance: the picture's height at 1 m / its height in traced pixels
             cb.SetGlobalVector(IdDen, new Vector4(Mathf.Clamp(GiConfig.RtHistory.Value, 4, 64), 2f / proj.m11 / gh, 0f, 1f));
+            cb.SetGlobalFloat(IdNoFarHold, GiTest.RtNoFarHold ? 1f : 0f);
             cb.SetGlobalVector(IdPrevUV, _prevUV);
             cb.SetGlobalMatrix(IdPrevW2V, _prevW2V);
             // the rays, and the trace started

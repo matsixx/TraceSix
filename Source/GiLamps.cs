@@ -38,7 +38,9 @@ namespace TraceSix.Source
             public bool ir;                        // an infrared light (the game's IkLight): there only through night vision
             public Vector3 pos, fwd;
             public float range, cosHalf, power;    // power = its intensity, not faded by distance
-            public float start;                    // a spot's: how far along its axis its light starts (StartOf)
+            public float start;                    // a spot's: how far along its axis its light starts (StartOf; a moving one's: Front)
+            public bool fronted;                   // a moving spot's start has been measured
+            public Vector3 shift;                  // a point light's: from inside a wall or a prop out of it (GiBuriedLamps)
             public Color col;                      // colour x intensity, as the game's light pass takes it
             public Vector3 up;                     // a spot's, for its cookie
             public Texture2D cookie;               // a spot's (the game's light pass shapes its beam by the alpha)
@@ -166,7 +168,7 @@ namespace TraceSix.Source
                 Lamp k = _rtMove[j];
                 int i = n + j;
                 _pos[i] = new Vector4(k.pos.x, k.pos.y, k.pos.z, 1f / (k.range * k.range));
-                _col[i] = new Vector4(k.col.r, k.col.g, k.col.b, 0f);
+                _col[i] = new Vector4(k.col.r, k.col.g, k.col.b, k.start);
                 _dir[i] = new Vector4(k.fwd.x, k.fwd.y, k.fwd.z, k.cosHalf);
                 int slice = CookieSlice(k.cookie);
                 _up[i] = slice < 0 ? Vector4.zero : new Vector4(k.up.x, k.up.y, k.up.z, InAlpha(k.cookie) ? slice + 1 : -(slice + 1));
@@ -179,6 +181,7 @@ namespace TraceSix.Source
                 Shader.SetGlobalVectorArray(IdUp, _up);
             }
             _rtMoveShown = m;
+            ShowTraced(n, m);
             for (int i = 0; i < n + m; i++)
             {
                 Vector4 p = _pos[i], d = _dir[i], c = _col[i], u = _up[i];
@@ -195,6 +198,25 @@ namespace TraceSix.Source
                     + "); the nearest '" + _rtMove[0].light.name + "' " + (_rtMove[0].pos - cam).magnitude.ToString("F1") + " m from the camera.");
             }
             return n + m;
+        }
+
+        // TraceSixLight (_GiLampTraced): which of the game's Lights are in that list, by their own place and range as they are
+        // now (a lamp taken out of a wall is listed elsewhere: GiBuriedLamps). The light pass lays the rays' share into these
+        // alone; the lamps past the list are drawn as the game draws them.
+        private static readonly Vector4[] _traced = new Vector4[Max];
+        private static readonly int IdTraced = Shader.PropertyToID("_GiLampTraced"), IdTracedOn = Shader.PropertyToID("_GiLampTracedOn");
+
+        private static void ShowTraced(int still, int moving)
+        {
+            for (int i = 0; i < Max; i++)
+            {
+                Light l = i < still ? _best[i].light : i < still + moving ? _rtMove[i - still].light : null;
+                if (l == null) { _traced[i] = Vector4.zero; continue; }
+                Vector3 p = l.transform.position;
+                _traced[i] = new Vector4(p.x, p.y, p.z, 1f / Mathf.Max(l.range * l.range, 1e-4f));
+            }
+            Shader.SetGlobalVectorArray(IdTraced, _traced);
+            Shader.SetGlobalFloat(IdTracedOn, 1f);
         }
 
         // The list the shaders hold now (the still lamps, then the moving ones CopyLamps last placed - a slot the still
@@ -322,7 +344,9 @@ namespace TraceSix.Source
             {
                 Lamp k = _rtMove[i];
                 Read(k);
-                if (k.on) _rtMove[lit++] = k;
+                if (!k.on) continue;
+                if (!k.fronted) { k.fronted = true; k.start = Front(k); }
+                _rtMove[lit++] = k;
             }
             return lit;
         }
@@ -377,7 +401,7 @@ namespace TraceSix.Source
         public static void Reset()
         {
             _all.Clear();
-            _started = 0;
+            _started = _buried = 0;
             _moving.Clear();
             _byLight.Clear();
             _again.Clear();
@@ -485,7 +509,8 @@ namespace TraceSix.Source
                 + fillsOn + " the game's own fill lights by name (...GI; " + fills + " in the map): " + (GiConfig.Fills.Value ? "bounced like any lamp (the setting)."
                     : standIns + " of them bounced, being all that is lit of their lamp (its real light switched off by the game), the rest not.")
                 + " The game works in " + QualitySettings.activeColorSpace + " colour space.");
-            Plugin.LogDetail("[TraceSix] Lamps in a fixture: for " + _started + " spots the light starts at the far side of the lamp's own fixture or glowing screen, not at the game's Light above it (never more than 3 m or a third of its reach along).");
+            Plugin.LogDetail("[TraceSix] Lamps in a fixture: for " + _started + " spots the light starts ahead of the game's Light, clear of the lamp's own fixture, housing or glowing screen (at least " + StartStep + " m where the game's light casts no shadows, never more than 3 m or a third of its reach). "
+                + _buried + " lamps stand inside a wall, a ceiling or a prop of the map and shine from outside it.");
         }
 
         private static void Read(Lamp k)
@@ -521,7 +546,11 @@ namespace TraceSix.Source
             k.col = l.color * k.power;
             k.on = lit && GiCulling.Present(l.gameObject) && k.range > 0.5f && k.col.maxColorComponent > 0.01f;
             Switched(k, first);
-            if (!k.spot) return;
+            if (!k.spot)
+            {
+                if (first && l.shadows == LightShadows.None && GiBuriedLamps.Shift(k.pos, out k.shift)) _buried++;
+                return;
+            }
             k.fwd = l.transform.forward;
             k.up = l.transform.up;
             if (first) k.start = StartOf(k);
@@ -576,25 +605,67 @@ namespace TraceSix.Source
         //   The fixture = the meshes under the lamp's EFT.Interactive.LampController that the spot's axis
         // passes through; its far side = their farthest corner along that axis. Never more than 3 m or a third
         // of the lamp's reach: a lamp post in one mesh with its arm would otherwise push it to the ground.
-        //   A shadowless spot without a LampController: the glowing thing it was placed with and shines through (Ground
-        // Zero's lobby screens have theirs 0.9 m behind the picture, in the wall) - ScreenBefore.
-        private static int _started;
+        //   A spot that casts no shadows in the game shines through whatever it was placed in, so nobody noticed the ones set
+        // inside something. On top of the fixture rule those start clear of
+        //   - a fixture their axis just misses (Interchange's 'adik' shop: the lights sit up to 0.76 m above the ceiling, half
+        //     of them a few cm beside their tube): its meshes up to BesideAxis off the axis (FixtureEnd);
+        //   - without a LampController, the glowing thing they were placed with (Ground Zero's lobby screens have theirs 0.9 m
+        //     behind the picture, in the wall) or the housing the light sits in (OwnMeshes);
+        //   - the first StartStep of anything: a ceiling's skin, a socket, the lamp's glass;
+        //   - the wall or ceiling the few listed in GiBuriedLamps are deep inside of.
+        private const float StartStep = 0.2f;
+        private const float BesideAxis = 0.3f;
+        private static int _started, _buried;
         private static float StartOf(Lamp k)
         {
             if (k.light == null) return 0f;
-            Component fixture = k.light.GetComponentInParent<EFT.Interactive.LampController>(true);
-            if (fixture == null) return ScreenBefore(k);
+            bool shinesThrough = k.light.shadows == LightShadows.None;
+            float most = Mathf.Min(3f, k.range / 3f);
             Vector3 f = k.fwd, side = Vector3.Cross(f, Mathf.Abs(f.y) < 0.9f ? Vector3.up : Vector3.right).normalized, across = Vector3.Cross(f, side);
-            float far = 0f;
-            foreach (MeshFilter mf in fixture.GetComponentsInChildren<MeshFilter>(true))
-                if (mf.sharedMesh != null && mf.GetComponent<MeshRenderer>() != null && OnAxis(k, mf, f, side, across, out _, out float d1) && d1 > far) far = d1;
-            far = Mathf.Min(far, 3f, k.range / 3f);
-            if (far > 0.05f) _started++;
-            return far > 0.05f ? far : 0f;
+            Component fixture = k.light.GetComponentInParent<EFT.Interactive.LampController>(true);
+            float start = fixture != null ? FixtureEnd(k, fixture, f, side, across, most, shinesThrough) : shinesThrough ? OwnMeshes(k, f, side, across, most) : 0f;
+            if (shinesThrough)
+            {
+                start = Mathf.Max(start, Mathf.Min(StartStep, k.range / 3f));
+                float buried = GiBuriedLamps.Start(k.pos);
+                if (buried > 0f) { _buried++; start = Mathf.Max(start, buried); }
+            }
+            if (start > 0f) _started++;
+            return start;
         }
 
-        // The spot's axis passes through the mesh's box, which lies from d0 to d1 along it.
-        private static bool OnAxis(Lamp k, MeshFilter mf, Vector3 f, Vector3 side, Vector3 across, out float d0, out float d1)
+        // Where a flashlight's light leaves it: the game sets the Light up to 12 cm behind the lens, and the few that cast shadows
+        // (Zenit 2DS, UltraFire WF-501B, Armytek Predator) blocked the middle of their own beam for the traced shadow rays.
+        private const float FrontMost = 0.25f;
+        private static float Front(Lamp k)
+        {
+            Component device = k.light.GetComponentInParent<TacticalComboVisualController>(true);
+            if (device == null) return 0f;
+            Vector3 f = k.fwd, side = Vector3.Cross(f, Mathf.Abs(f.y) < 0.9f ? Vector3.up : Vector3.right).normalized, across = Vector3.Cross(f, side);
+            float far = 0f;
+            foreach (MeshFilter mf in device.GetComponentsInChildren<MeshFilter>(true))
+                if (mf.sharedMesh != null && OffAxis(k, mf, f, side, across, out _, out float d1) <= 0f) far = Mathf.Max(far, d1);
+            return Mathf.Min(far, FrontMost);
+        }
+
+        private static float FixtureEnd(Lamp k, Component fixture, Vector3 f, Vector3 side, Vector3 across, float most, bool shinesThrough)
+        {
+            float on = 0f, beside = 0f;
+            foreach (MeshFilter mf in fixture.GetComponentsInChildren<MeshFilter>(true))
+            {
+                if (mf.sharedMesh == null || mf.GetComponent<MeshRenderer>() == null) continue;
+                float off = OffAxis(k, mf, f, side, across, out _, out float d1);
+                if (off <= 0f) on = Mathf.Max(on, d1);
+                if (off <= BesideAxis) beside = Mathf.Max(beside, d1);
+            }
+            on = Mathf.Min(on, most);
+            if (on > 0.05f) return on;
+            // (a short one washes the wall beside it: moved, it would start behind that wall)
+            return shinesThrough && k.range >= 3f && beside > 0.005f ? Mathf.Min(beside, most) + 0.05f : 0f;
+        }
+
+        // How far the spot's axis passes from the mesh's box (0 = through it), which lies from d0 to d1 along it.
+        private static float OffAxis(Lamp k, MeshFilter mf, Vector3 f, Vector3 side, Vector3 across, out float d0, out float d1)
         {
             Bounds b = mf.sharedMesh.bounds;
             Matrix4x4 l2w = mf.transform.localToWorldMatrix;
@@ -609,39 +680,44 @@ namespace TraceSix.Source
                 s0 = Mathf.Min(s0, s); s1 = Mathf.Max(s1, s);
                 a0 = Mathf.Min(a0, a); a1 = Mathf.Max(a1, a);
             }
-            return s0 <= 0f && s1 >= 0f && a0 <= 0f && a1 >= 0f;
+            return Mathf.Max(0f, Mathf.Max(Mathf.Max(s0, -s1), Mathf.Max(a0, -a1)));
         }
 
-        // How far along its axis a shadowless spot leaves the glowing mesh placed with it (under the same parent, or one object
-        // further down): a screen, a lit poster, no thicker than 2 m. 0 = it shines through none.
+        // How far along its axis a shadowless spot leaves the meshes placed with it (under the same parent, or one object
+        // further down): a screen or a lit poster it shines through, no thicker than 2 m, or the housing it sits in.
         private const int GroupMost = 40;   // a parent of more objects is a part of the map, not the thing the light belongs to
+        private const float HousingMost = 3f;
         private static readonly List<Material> _screenMats = new List<Material>();
-        private static float ScreenBefore(Lamp k)
+        private static float OwnMeshes(Lamp k, Vector3 f, Vector3 side, Vector3 across, float most)
         {
             Transform p = k.light.transform.parent;
-            if (p == null || p.childCount > GroupMost || k.light.shadows != LightShadows.None) return 0f;
-            Vector3 f = k.fwd, side = Vector3.Cross(f, Mathf.Abs(f.y) < 0.9f ? Vector3.up : Vector3.right).normalized, across = Vector3.Cross(f, side);
-            float far = Through(k, p, f, side, across);
+            if (p == null || p.childCount > GroupMost) return 0f;
+            float far = Through(k, p, f, side, across, most);
             for (int i = 0; i < p.childCount; i++)
             {
                 Transform c = p.GetChild(i);
-                far = Mathf.Max(far, Through(k, c, f, side, across));
-                for (int j = 0; j < c.childCount && c.childCount <= GroupMost; j++) far = Mathf.Max(far, Through(k, c.GetChild(j), f, side, across));
+                far = Mathf.Max(far, Through(k, c, f, side, across, most));
+                for (int j = 0; j < c.childCount && c.childCount <= GroupMost; j++) far = Mathf.Max(far, Through(k, c.GetChild(j), f, side, across, most));
             }
-            if (far <= 0.05f) return 0f;
-            _started++;
-            return far + 0.05f;   // (just clear of the picture: a flat screen's box ends in it)
+            return far;
         }
 
-        private static float Through(Lamp k, Transform t, Vector3 f, Vector3 side, Vector3 across)
+        private static float Through(Lamp k, Transform t, Vector3 f, Vector3 side, Vector3 across, float most)
         {
             MeshFilter mf = t.GetComponent<MeshFilter>();
             MeshRenderer r = mf != null ? t.GetComponent<MeshRenderer>() : null;
-            if (r == null || mf.sharedMesh == null || !OnAxis(k, mf, f, side, across, out float d0, out float d1)) return 0f;
-            if (d1 - d0 > 2f || d1 > Mathf.Min(3f, k.range / 3f)) return 0f;
+            if (r == null || mf.sharedMesh == null) return 0f;
+            float off = OffAxis(k, mf, f, side, across, out float d0, out float d1), end = 0f;
+            Bounds b = VoxelScene.TransformBounds(mf.sharedMesh.bounds, t.localToWorldMatrix);
+            if (Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z)) <= HousingMost)
+            {
+                b.Expand(0.1f);
+                if (b.Contains(k.pos)) end = Mathf.Min(d1 + 0.02f, most);
+            }
+            if (off > 0f || d1 <= 0.05f || d1 - d0 > 2f || d1 > most) return end;
             r.GetSharedMaterials(_screenMats);
-            foreach (Material m in _screenMats) if (GiEmission.Of(m) != null) return d1;
-            return 0f;
+            foreach (Material m in _screenMats) if (GiEmission.Of(m) != null) return Mathf.Max(end, d1 + 0.05f);   // (just clear of the picture: a flat screen's box ends in it)
+            return end;
         }
 
         // A still lamp that has gone out or come on: the light cells round it are woken (GiProbes.WakeLamp), or
@@ -900,7 +976,7 @@ namespace TraceSix.Source
             {
                 if (i >= n) { _pos[i] = _col[i] = _up[i] = Vector4.zero; _dir[i] = new Vector4(0f, 0f, 0f, -2f); continue; }
                 Lamp k = _best[i];
-                _pos[i] = new Vector4(k.pos.x, k.pos.y, k.pos.z, 1f / (k.range * k.range));
+                _pos[i] = new Vector4(k.pos.x + k.shift.x, k.pos.y + k.shift.y, k.pos.z + k.shift.z, 1f / (k.range * k.range));
                 _col[i] = new Vector4(k.col.r, k.col.g, k.col.b, k.spot ? k.start : 0f);
                 _dir[i] = k.spot ? new Vector4(k.fwd.x, k.fwd.y, k.fwd.z, k.cosHalf) : new Vector4(0f, 0f, 0f, -2f);
                 // a spot's cookie: its slice + 1, negative where the texture keeps it in red (no alpha channel)
@@ -914,6 +990,7 @@ namespace TraceSix.Source
             Shader.SetGlobalVectorArray(IdUp, _up);
             if (_cookies != null) Shader.SetGlobalTexture(IdCookies, _cookies);
             Shader.SetGlobalFloat(IdCount, n);
+            ShowTraced(n, 0);   // (the moving ones' slots are empty until CopyLamps)
 
             // Whenever the number in use has changed (at most every 10 s, 40 lines a raid): how many lamps there
             // are where the player is NOW. (One line early in the raid says nothing about the room you are in later.)

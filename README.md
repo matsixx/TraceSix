@@ -54,7 +54,7 @@ explains itself in the menu. The tables below are the basic view; tick **Advance
 |---|---|---|
 | Enabled | On | Off restores the game's own lighting. |
 | Toggle Key | Insert | Switches Enabled off and on to compare. |
-| Strength | 1 | How bright the bounced light is. 1 = exactly what the game's sun and sky give. |
+| Strength | 1.2 | How bright the bounced light is. 1 = exactly what the game's sun and sky give. |
 | Sky Light From CloudSix | On | With CloudSix, the sky's light follows CloudSix's sky: its clouds, dusk and night. |
 | Detail Reach | 24 | How far around you the finest light reaches, in metres (16 = cheaper). |
 | Detail Height | 12 | How far above and below you the finest light reaches, in metres (8 = cheaper). |
@@ -73,7 +73,7 @@ explains itself in the menu. The tables below are the basic view; tick **Advance
 | Light Through Cloth | 0.8 | How much sun gets through sunlit cloth. 0 = cloth stops light like a wall. |
 | Even Light on Nets | On | Nets, fences, grates and far foliage get one even light instead of rings and moiré. |
 | Fine Voxel AO | On | Contact shading in tight spots near you (voxel light only; the ray-traced light sees these already). |
-| Fine Voxel AO Strength | 0.7 | How dark Fine Voxel AO makes them. |
+| Fine Voxel AO Strength | 0.5 | How dark Fine Voxel AO makes them. |
 
 ### 2. Glass
 
@@ -156,6 +156,7 @@ trade quality for frames on your PC, or to look at what the light is doing.
 
 If you need frames back:
 
+- Lower your upscaler's quality, like Balanced to Performance. This helps the most, there are fewer pixels to light.
 - Turn off **Ray Tracing** to use the voxel light and the game's own shadows.
 - Lower **Light Update Rate**, **Detail Reach** or **Detail Height**.
 - With ray tracing on, raise **Pixel Step** to 4, or turn off **Ray-Traced Textures** or **Traced Second Bounce**.

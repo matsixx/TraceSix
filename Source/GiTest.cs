@@ -62,6 +62,8 @@ namespace TraceSix.Source
         public static bool NoGlow;          // glowing surfaces give no light, whatever the setting says (the glow stays built)
         public static bool RtNoStereo;      // VR: no stereo blend, whatever Stereo Blend In VR says
         public static bool RtNoSteadyEdges; // the picture pixels' light not kept over frames (RTFULLHIST), whatever Steady Edges says
+        public static bool NoSnow;          // the light bounces off the ground as if the game's snow weren't on it (GiProbes.UpdateSnow)
+        public static bool RtNoFarHold;     // far relief's ray-traced light starts over where a pixel's own face isn't found (RtFarHold off)
         public static bool RtStillPixels;   // the traced pixels in the middle of their blocks, whatever Move Traced Pixels says
         public static bool NearerFacing; // a surface's facing from the nearer pixel of each pair, whatever Accurate Edge Facing says
         public static bool RtNoRefl;     // ReflectSix's off-screen reflection rays not traced (it falls back to the voxels)
@@ -87,6 +89,7 @@ namespace TraceSix.Source
         public static int RtShadowRays = -1; // 1 a shadow ray per pixel, 0 one per 2 x 2 (-1 = as Shadow Rays says)
         public static bool RtSunAnyHit;      // Shadow Rays Full: the sun's blocker distance from the first hit found, not the nearest
         public static bool RtSwayUnpaced;    // the tree sway every SwayEvery frames, whatever GiRtTrees.SwayPerSecond says
+        public static bool RtGlassWhole;     // the rays' looks for glass go through the whole map's scene, not the glass's own
         public static bool RtNoGlassTint;    // sunlight through the see-through glass untinted, whatever Tinted Sunlight Through Glass says
         // Live knobs (UnityExplorer) for Tinted Sunlight Through Glass: at Glass Transparency 0 the glass's colour taken to
         // the power 1 + GlassSunDeepen (deeper, as thicker glass absorbs more) and the light x GlassSunDarkest (at 1: as it is, x 1);
@@ -213,6 +216,7 @@ namespace TraceSix.Source
             "the tree sway held to 30 updates a second (against every other frame; - = what that saves)|as set|rt: trees every other frame",
             "FogSix's sun map traced whole about 7 times a second (against every 4 frames; - = what that saves)|as set|rt: fog map every 4 frames",
             "light through the glass tinted (the sun's rays and the light cells' rays looking for glass on their way, against none; look at a sunlit glass-block window)|as set|rt: glass sunlight untinted",
+            "the rays' looks for glass going through the whole map instead of the glass's own scene (+ = what its own scene saves)|rt: glass in the whole map|as set",
             "characters in the rays (every ray's second look, at them; against none, their game sun shadows back)|as set|rt: no characters",
             "loose loot in the rays (with Trace Loose Loot on; against none: its game sun shadows back)|as set|rt: no loose loot",
             "sun rays skipping surfaces facing away from the sun (- = what the skip saves)|rt: sun skips facing away|as set",
@@ -245,7 +249,7 @@ namespace TraceSix.Source
         {
             "as set", "rt: no trace", "rt: no reflections", "rt: reflections one cell", "rt: no game glass reflections", "rt: no glass behind glass", "rt: no glass denoise", "rt: reflections spotty", "rt: no lens rays", "rt: no textures", "rt: no sun shadows", "rt: sun past cutouts",
             "rt: shadow rays full", "rt: shadow rays quarter", "rt: shadow rays full, first hit", "rt: no fog sun map",
-            "rt: trees still", "rt: trees every other frame", "rt: fog map every 4 frames", "rt: glass sunlight untinted", "rt: no characters", "rt: no loose loot", "rt: sun skips facing away", "rt: sun from every surface", "rt: sun 1000", "light pass: own",
+            "rt: trees still", "rt: trees every other frame", "rt: fog map every 4 frames", "rt: glass sunlight untinted", "rt: glass in the whole map", "rt: no characters", "rt: no loose loot", "rt: sun skips facing away", "rt: sun from every surface", "rt: sun 1000", "light pass: own",
             "light pass: game", "glow off", "rt: no direct lamp shadows", "rt: no shadow denoiser", "rt: no lamp reuse",
             "facing by the nearer pixel",
         };
@@ -281,13 +285,13 @@ namespace TraceSix.Source
             RtFullRate = RtFullCells = RtSun1000 = false;
             RtAo = -1;
             LightPass = -1;
-            RtNoDirectLamps = RtNoShadowDn = RtNoLampReuse = NoGlow = RtNoStereo = RtNoSteadyEdges = RtStillPixels = false;
+            RtNoDirectLamps = RtNoShadowDn = RtNoLampReuse = NoGlow = RtNoStereo = RtNoSteadyEdges = RtStillPixels = RtNoFarHold = NoSnow = false;
             GlassOff = GlassNoLight = GlassOneTap = GameGlassOff = false;
             GlassNoSun = GlassNoSsr = GlassNoCopy = GlassOwnDrawOff = GlassNoMv = false;
             RtSunSkip = RtSunAll = RtVisNoLimit = false;
             NoCloth = false;
             NoSteady = NoVis = NoNets = Height8 = NoFineAo = false;
-            RtNoFogMap = RtTreesStill = RtNoCharacters = RtNoLoot = RtSunPastCutouts = RtSunAnyHit = RtSwayUnpaced = RtFogUnpaced = RtNoGlassTint = false;
+            RtNoFogMap = RtTreesStill = RtNoCharacters = RtNoLoot = RtSunPastCutouts = RtSunAnyHit = RtSwayUnpaced = RtFogUnpaced = RtNoGlassTint = RtGlassWhole = false;
             RtLightPastCutouts = false;
             RtLength = 0f;
             RtShadowRays = -1;
@@ -361,6 +365,7 @@ namespace TraceSix.Source
                 case "rt: trees every other frame": RtSwayUnpaced = true; break;
                 case "rt: fog map every 4 frames": RtFogUnpaced = true; break;
                 case "rt: glass sunlight untinted": RtNoGlassTint = true; break;
+                case "rt: glass in the whole map": RtGlassWhole = true; break;
                 case "rt: no characters": RtNoCharacters = true; break;
                 case "rt: no loose loot": RtNoLoot = true; break;
                 case "cloth: no light through": NoCloth = true; break;
@@ -378,6 +383,7 @@ namespace TraceSix.Source
                 case "rt: no shadow denoiser": RtNoShadowDn = true; break;
                 case "rt: no lamp reuse": RtNoLampReuse = true; break;
                 case "glow off": NoGlow = true; break;
+                case "no snow": NoSnow = true; break;
                 case "rt: no stereo blend": RtNoStereo = true; break;
                 case "rt: no steady edges": RtNoSteadyEdges = true; break;
                 case "rt: traced pixels still": RtStillPixels = true; break;

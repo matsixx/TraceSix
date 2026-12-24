@@ -120,9 +120,8 @@ namespace TraceSix.Source
         {
             // A new version starts from its own defaults (as CloudSix does): the settings file is emptied when
             // the version it was written by is not this one, so a retuned default or a renamed setting leaves
-            // no old value behind. By major.minor: the third number changes with every test build.
-            System.Version v = BepInEx.MetadataHelper.GetMetadata(typeof(Plugin)).Version;
-            string currentVersion = v.Major + "." + v.Minor;
+            // no old value behind. Every release does this.
+            string currentVersion = BepInEx.MetadataHelper.GetMetadata(typeof(Plugin)).Version.ToString();
             var version = cfg.Bind("Internal", "ConfigVersion", "", Hidden("Do not modify"));
             if (version == null || version.Value != currentVersion)
             {
@@ -144,7 +143,7 @@ namespace TraceSix.Source
             ToggleKey = cfg.Bind(G, "Toggle Key", new KeyboardShortcut(UnityEngine.KeyCode.Insert), Basic(
                 "Switches Enabled off and on, to compare the picture with and without. Switched back on, the light fades "
                 + "in over about a second and a half.", 100));
-            Strength = cfg.Bind(G, "Strength", 1f, Basic(
+            Strength = cfg.Bind(G, "Strength", 1.2f, Basic(
                 "How bright the bounced light is. 1 = exactly what the game's own sun and sky give, which leaves shade and "
                 + "window-lit rooms darker than an eye would see them. Higher = rooms read more as they would to someone "
                 + "standing in them.", 99, new AcceptableValueRange<float>(0f, 3f)));
@@ -230,7 +229,7 @@ namespace TraceSix.Source
                 + "2 m you move), 25 cm out to 8 to 12 m (every 4 m), then the light's own 0.5 m voxels out to about 25 m, "
                 + "fading out there, where AOSix's AO takes over. The voxel light only (ray-traced light sees this already); "
                 + "flat screen, VR and scopes. Video memory: about 55 MB.", 83));
-            FineAoStrength = cfg.Bind(G, "Fine Voxel AO Strength", 0.7f, Basic(
+            FineAoStrength = cfg.Bind(G, "Fine Voxel AO Strength", 0.5f, Basic(
                 "How dark Fine Voxel AO makes shut-in places. 0 = none.", 82, new AcceptableValueRange<float>(0f, 1f)));
             // advanced
             Smooth =cfg.Bind(G, "Smooth Indirect Light", true, Advanced(
@@ -356,9 +355,10 @@ namespace TraceSix.Source
                 + "far as you can see, from small and thin things too, with edges that soften with distance from what casts them. "
                 + "The game's own sun shadow is then left to the grass. Needs Ray Tracing. Off = the game's own sun shadows.", 92));
             RtDirectLamps = cfg.Bind(R, "Ray-Traced Direct Lamp Shadows", true, Basic(
-                "The lamps' direct light shadowed by the real geometry: no lamp light through walls, shelves and floors. The "
-                + "game's lamp shadow maps are then switched off and its fill lights beside a lit lamp go dark. Needs Ray "
-                + "Tracing. Off = the game's own lamp shadows and fill lights.", 91));
+                "The lamps' direct light shadowed by the real geometry: no lamp light through walls, shelves and floors. For the "
+                + "60 lamps nearest you; the ones past them are drawn as the game draws them. The game's lamp shadow maps are "
+                + "then switched off and its fill lights beside a lit lamp go dark. Needs Ray Tracing. Off = the game's own "
+                + "lamp shadows and fill lights.", 91));
             // GiRtDynamic: the characters (and their give-back to the game's sun shadow); GiRtTrees: the sway and wind
             RtChars = cfg.Bind(R, "Trace Characters", true, Basic(
                 "The characters within Non-Static Reach of you (Non-Static Max Characters at most, yours always) in the ray-traced "

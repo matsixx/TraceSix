@@ -676,6 +676,8 @@ namespace TraceSix.Source
         {
             _fresh = true;
             _sun = null;
+            _snowTexture = null;
+            Shader.SetGlobalVector(IdSnow, Vector4.zero);
         }
 
         private static bool Ensure()
@@ -1076,6 +1078,7 @@ namespace TraceSix.Source
             Grid g = _g[c];
             Vector3 cp = cam.transform.position;
             UpdateSun();
+            UpdateSnow();
             PickIndoor(cp);
             Shader.SetGlobalFloat(IdLookup, 1f);
 
@@ -3054,6 +3057,37 @@ namespace TraceSix.Source
             Color col = lit ? _sun.color * _sun.intensity : Color.black;
             Shader.SetGlobalVector(IdSunDir, new Vector4(d.x, d.y, d.z, lit ? 1f : 0f));
             Shader.SetGlobalVector(IdSunColor, new Vector4(col.r, col.g, col.b, 0f));
+        }
+
+        //--- snow --------------------------------------------------------------------------------------------
+
+        // The game paints its snow over the picture (SnowWetRenderer), so the materials and voxels our rays read have none: the
+        // shaders lay it on what a ray hits by the game's own values (GISixProbesCore SnowOn). Here: whether there is any, and
+        // its colour. (Those values stay set when the season has none: _GiSnow.w is what switches it off.)
+        private static readonly int IdSnow = Shader.PropertyToID("_GiSnow");
+        private static Texture _snowTexture;
+        private static Color _snowColour;
+
+        private static void UpdateSnow()
+        {
+            SnowWetRenderer snow = null;
+            if (!GiTest.NoSnow && Seasons.Controller != null && Seasons.Controller.Status != ESeasonStatus.Summer && EFT.Weather.WeatherController.Instance != null
+                && EFT.Weather.WeatherController.Instance.RainController != null)
+                snow = EFT.Weather.WeatherController.Instance.RainController._snowWetRenderer;
+            if (snow == null || !snow.isActiveAndEnabled || snow.Wetting <= 0f || snow.Opaqueness <= 0f || snow.AlbedoTex == null)
+            {
+                Shader.SetGlobalVector(IdSnow, Vector4.zero);
+                return;
+            }
+            if (_snowTexture != snow.AlbedoTex)
+            {
+                _snowTexture = snow.AlbedoTex;
+                _snowColour = GiGameGlass.Average(_snowTexture);
+                Plugin.LogDetail("[TraceSix] Snow on the ground (" + (snow.WinterShow ? "winter" : "early spring") + "): colour " + _snowColour.r.ToString("F2") + ", "
+                    + _snowColour.g.ToString("F2") + ", " + _snowColour.b.ToString("F2") + ", fallen " + snow.Wetting.ToString("F2") + ", from a facing of "
+                    + snow.WetAngleMin.ToString("F2") + " to " + snow.WetAngleMax.ToString("F2") + ".");
+            }
+            Shader.SetGlobalVector(IdSnow, new Vector4(_snowColour.r, _snowColour.g, _snowColour.b, snow.WinterShow ? 1f : 2f));
         }
 
         //--- log ---------------------------------------------------------------------------------------------

@@ -7,7 +7,7 @@
     <Nullable>disable</Nullable>
     <Authors>matsix</Authors>
     <Copyright>Copyright (C) 2026 matsix. Licensed under the GNU GPL v3.</Copyright>
-    <AssemblyVersion>1.2.1</AssemblyVersion>
+    <AssemblyVersion>1.2.2</AssemblyVersion>
     <FileVersion>$(AssemblyVersion)</FileVersion>
     <Version>$(AssemblyVersion)</Version>
     <Configurations>Debug;Release</Configurations>
