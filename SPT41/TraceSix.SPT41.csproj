@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- SPT 4.1 -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <DefineConstants>$(DefineConstants);SPT41</DefineConstants>
+    <OutputPath>..\bin\$(Configuration)\SPT41\</OutputPath>
+    <GameFolder>F:\SPT4.1</GameFolder>
+  </PropertyGroup>
+
+  <!-- References resolve from libs/ (DLLs copied from the game's Managed folder and BepInEx/core). Assembly-CSharp is the
+       publicized copy the other mods share (private members public). -->
+  <ItemGroup>
+    <Reference Include="..\libs\BepInEx.dll" Private="false" />
+    <Reference Include="..\libs\0Harmony.dll" Private="false" />
+    <Reference Include="..\libs\spt-reflection.dll" Private="false" />
+    <Reference Include="..\libs\Assembly-CSharp.dll" Private="false" />
+    <Reference Include="..\libs\Comfort.dll" Private="false" />
+    <Reference Include="..\libs\Comfort.Unity.dll" Private="false" />
+    <Reference Include="..\libs\UnityEngine.dll" Private="false" />
+    <Reference Include="..\libs\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="..\libs\UnityEngine.TerrainModule.dll" Private="false" />
+    <Reference Include="..\libs\UnityEngine.PhysicsModule.dll" Private="false" />
+    <Reference Include="..\libs\UnityEngine.AssetBundleModule.dll" Private="false" />
+  </ItemGroup>
+
+  <!-- The shader bundle goes to plugins\TraceSix\Assets\tracesix. 4.1 and 5.0 have a bundle of their own. -->
+  <Target Name="DeployToGame" AfterTargets="Build" Condition="'$(DeployMod)' == 'true' And Exists('$(GameFolder)\BepInEx\plugins\TraceSix')">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(GameFolder)\BepInEx\plugins\TraceSix" />
+    <Message Importance="high" Text="==&gt; TraceSix.dll deployed to $(GameFolder)\BepInEx\plugins\TraceSix" />
+  </Target>
+
+</Project>

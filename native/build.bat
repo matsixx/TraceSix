@@ -3,9 +3,11 @@
 @rem Licensed under the GNU General Public License version 3, WITHOUT ANY WARRANTY. See LICENSE.txt.
 
 @echo off
-REM Builds TraceSixRT.dll (TraceSix's hardware ray tracing: a D3D12 device beside the game's D3D11 one) with MSVC,
-REM and copies it into the game's TraceSix folder. The trace shader's source lives in the Unity project (shader
-REM sources never sit in a mod's folder): dxc compiles it from there into build\GISixRTTrace.h first.
+REM Builds TraceSixRT.dll (TraceSix's hardware ray tracing: a D3D12 device beside the game's D3D11 one) with MSVC:
+REM   build.bat         both versions: build\SPT41\TraceSixRT.dll and build\SPT50\TraceSixRT.dll
+REM   build.bat SPT41   that one only
+REM Nothing is copied into a game (it goes in BepInEx\plugins\TraceSix\native). The trace shader's source lives in the Unity
+REM project (shader sources never sit in a mod's folder): dxc compiles it from there into build\GISixRTTrace.h first.
 setlocal
 
 set SCRIPT_DIR=%~dp0
@@ -13,7 +15,8 @@ set VCVARS="C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary
 set DXC="C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe"
 set HLSL="F:\Unity Game Project\tarkov stuff\Assets\Volumetric clouds\GISixRT\GISixRTTrace.hlsl"
 set WIND="F:\Unity Game Project\tarkov stuff\Assets\Volumetric clouds\GISixRT\GISixRTWind.hlsl"
-set DEPLOY=F:\SPT4.1\BepInEx\plugins\TraceSix\native
+set VERSIONS=SPT41 SPT50
+if not "%~1"=="" set VERSIONS=%~1
 
 if not exist %VCVARS% ( echo [build] vcvars64.bat not found: adjust VCVARS. & exit /b 1 )
 if not exist %DXC% ( echo [build] dxc.exe not found: adjust DXC. & exit /b 1 )
@@ -38,19 +41,23 @@ if errorlevel 1 ( popd & echo [build] tree wind shader FAILED & exit /b 1 )
 call %VCVARS% >nul
 if errorlevel 1 ( popd & echo [build] failed to init MSVC env. & exit /b 1 )
 
-echo [build] compiling GISixRT.cpp ...
+for %%V in (%VERSIONS%) do (
+  call :compile %%V
+  if errorlevel 1 ( popd & echo [build] %%V FAILED & exit /b 1 )
+)
+popd
+endlocal
+exit /b 0
+
+:compile
+echo [build] compiling GISixRT.cpp for %1 ...
+if not exist build\%1 mkdir build\%1
 REM /MT = static CRT so the DLL needs no VC++ redist on the user's machine.
-cl /nologo /LD /O2 /EHsc /MT /std:c++17 /DNDEBUG /W3 ^
-   /Fo"build\\" /Fe"build\TraceSixRT.dll" ^
+cl /nologo /LD /O2 /EHsc /MT /std:c++17 /DNDEBUG /D%1 /W3 ^
+   /Fo"build\%1\\" /Fe"build\%1\TraceSixRT.dll" ^
    GISixRT.cpp ^
    /link d3d11.lib d3d12.lib dxgi.lib dxguid.lib ^
-   /IMPLIB:"build\TraceSixRT.lib"
-set RESULT=%errorlevel%
-popd
-if %RESULT% neq 0 ( echo [build] FAILED (exit %RESULT%) & exit /b %RESULT% )
-
-if not exist "%DEPLOY%" mkdir "%DEPLOY%"
-copy /Y "%SCRIPT_DIR%build\TraceSixRT.dll" "%DEPLOY%\TraceSixRT.dll" >nul
-if errorlevel 1 ( echo [build] copy to %DEPLOY% FAILED - is the game running? & exit /b 1 )
-echo [build] OK -^> %DEPLOY%\TraceSixRT.dll
-endlocal
+   /IMPLIB:"build\%1\TraceSixRT.lib"
+if errorlevel 1 exit /b 1
+echo [build] OK -^> %SCRIPT_DIR%build\%1\TraceSixRT.dll
+exit /b 0

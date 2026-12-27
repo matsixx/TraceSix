@@ -3,7 +3,9 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.14.37411.7 d17.14
 MinimumVisualStudioVersion = 10.0.40219.1
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TraceSix", "TraceSix.csproj", "{CA6D018A-C40D-6841-9BAC-D9ED4CA6322E}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TraceSix.SPT41", "SPT41\TraceSix.SPT41.csproj", "{CA6D018A-C40D-6841-9BAC-D9ED4CA6322E}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TraceSix.SPT50", "SPT50\TraceSix.SPT50.csproj", "{5B0E2C71-8D3A-4E57-9F16-2C7A41D8E350}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -15,6 +17,10 @@ Global
 		{CA6D018A-C40D-6841-9BAC-D9ED4CA6322E}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{CA6D018A-C40D-6841-9BAC-D9ED4CA6322E}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{CA6D018A-C40D-6841-9BAC-D9ED4CA6322E}.Release|Any CPU.Build.0 = Release|Any CPU
+		{5B0E2C71-8D3A-4E57-9F16-2C7A41D8E350}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{5B0E2C71-8D3A-4E57-9F16-2C7A41D8E350}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{5B0E2C71-8D3A-4E57-9F16-2C7A41D8E350}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{5B0E2C71-8D3A-4E57-9F16-2C7A41D8E350}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

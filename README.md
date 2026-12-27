@@ -18,7 +18,7 @@ Support my work on Ko-fi: https://ko-fi.com/matsix
 - The game's windows and car windows are lit by the same light, and its coloured glass tints the light through it
 - See-through glass-block windows: what is behind them shows through, blurred and tinted
 - Loot, bodies, your hands and gun lit like the walls around them, without the game's flat ambient on top
-- The scope lenses of WTT-ContentBackport reflect the real surroundings
+- The glass on a scope's eyepiece reflects the real surroundings (SPT 4.1: on the scopes of WTT-ContentBackport)
 - Scopes show the same lighting as the world around them
 - Hardware ray tracing (off by default): bounced light, sun and lamp shadows and ambient occlusion traced against the real geometry, with the characters near you and the swaying trees (bent by the wind) in the ray-traced scene, reflections in the game's windows, and the same light through scopes
 - The ray-traced light is denoised the way NVIDIA's ReBLUR does it (a blur before and after the history, a stabilized result), areas that just came into view start from the voxel light instead of a single ray, and a lamp or flashlight switching on or off shows in the bounced light within a few frames
@@ -27,7 +27,7 @@ Support my work on Ko-fi: https://ko-fi.com/matsix
 
 ## Requirements
 
-- SPT 4.1.
+- SPT 4.1 or SPT 5.0. Each has its own download; the files of one don't work in the other.
 - Ray tracing (off by default, turn on Ray Tracing; without it you get the voxel light): a GPU and driver with DirectX ray tracing tier 1.1, about 1 GB of free video memory. Tested on an AMD RX 9070 XT; players report it working on an AMD RX 7900 XTX and on NVIDIA cards down to an RTX 3080 10 GB.
 
 ## Install
@@ -64,7 +64,7 @@ explains itself in the menu. The tables below are the basic view; tick **Advance
 | Indirect Light In Scopes | On | Scopes get the bounced light. |
 | VR Support | On | Runs the mod in VR. |
 | Share Light Between Eyes | On | VR: the right eye takes the left eye's light where both see the same surface. A little cheaper. Needs Steady Indirect Light (Advanced). |
-| Maps Without Indirect Light | laboratory,labyrinth | Maps the mod stays off on. The Lab and the Labyrinth are lit by lamps alone and look as intended with the game's own light. |
+| Maps Without Indirect Light | laboratory,labyrinth | Maps the mod stays off on. The Lab and the Labyrinth are lit by lamps alone and look as intended with the game's own light. (SPT 5.0 has more versions of the Lab: laboratory_dark and laboratory_event are in the list there.) |
 | Glowing Surfaces Give Light | On | Signs, screens and other glowing surfaces light what is around them. |
 | String Lights Give Light | On | The Christmas string lights light what is around them, while they are lit. |
 | String Lights Strength | 1 | How bright that light is. |
@@ -85,7 +85,7 @@ explains itself in the menu. The tables below are the basic view; tick **Advance
 | Glass Tint | 0.6 | How much of the glass's colour what is behind them takes. |
 | Glass Frost | 0.4 | How blurred what is behind them is. |
 | Glass Screen-Space Reflections | On | The see-through glass also mirrors what is on screen. |
-| Real Scope Lens Reflections | On | The WTT-ContentBackport scope on the gun in your hands reflects the real surroundings instead of a fixed picture: ray-traced with Ray Tracing (flatscreen), else through the voxel world. |
+| Real Scope Lens Reflections | On | The glass on the eyepiece of the scope on the gun in your hands reflects the real surroundings instead of a fixed picture: ray-traced with Ray Tracing (flatscreen), else through the voxel world. On SPT 4.1 this works on the scopes of WTT-ContentBackport. |
 
 ### 3. Ray Tracing
 
@@ -172,7 +172,7 @@ If you need frames back:
 - **AOSix:** use 2.0.2 or newer: it makes room for Fine Voxel AO, an older one darkens the corners near you twice. With ray tracing lighting the picture, Ambient Occlusion = ScreenSpace lays AOSix's AO on top. AOSix's own bounce light is limited to its AO radius so near light isn't counted twice.
 - **FogSix:** with ray tracing on, its sun shafts use TraceSix's traced sun shadows (FogSix 1.0.2 or newer; with an older one the shafts come through walls).
 - **CloudSix:** the sky's light follows CloudSix's sky (Sky Light From CloudSix).
-- **WTT-ContentBackport:** its scope lenses reflect the real surroundings (Real Scope Lens Reflections).
+- **WTT-ContentBackport (SPT 4.1):** its scope lenses reflect the real surroundings (Real Scope Lens Reflections).
 - **SPT-VR:** supported. In VR the picture keeps the voxel light; Ray-Traced Light Cells works there too.
 
 ## Known limitations
@@ -191,10 +191,17 @@ report to `BepInEx/plugins/TraceSix/native/TraceSixRT-gpu-report.txt`. Please in
 ## Building from source
 
 ```sh
-dotnet build TraceSix.csproj -c Release
+dotnet build TraceSix.sln -c Release
 ```
 
-The project references the game's DLLs from a local `libs/` folder that isn't in the repository. Copy these
+This builds both versions: `bin/Release/SPT41/TraceSix.dll` and `bin/Release/SPT50/TraceSix.dll`. `Shared` holds the code
+both use, `SPT41` and `SPT50` what differs. Nothing is copied into a game unless you add `-p:DeployMod=true`.
+
+The SPT 5.0 project reads its references from the SPT 5.0 folder set as `GameFolder` in `SPT50/TraceSix.SPT50.csproj`. Start
+that game once first. Its code is native, so after compiling the build changes a few things plain C# can't do there
+(`SPT50/FitToGame.targets` says which).
+
+The SPT 4.1 project references the game's DLLs from a local `libs/` folder that isn't in the repository. Copy these
 into it from your SPT install:
 
 - From `EscapeFromTarkov_Data/Managed`: `Assembly-CSharp.dll` (publicized), `Comfort.dll`, `Comfort.Unity.dll`, `UnityEngine.dll`, `UnityEngine.CoreModule.dll`, `UnityEngine.PhysicsModule.dll`, `UnityEngine.TerrainModule.dll`, `UnityEngine.AssetBundleModule.dll`
@@ -202,7 +209,7 @@ into it from your SPT install:
 - From `BepInEx/plugins/spt`: `spt-reflection.dll`
 
 The shaders ship compiled in the `tracesix` bundle in each release, and the ray tracing ships as the prebuilt
-`native/TraceSixRT.dll`. Their shader source isn't part of this repository.
+`native/TraceSixRT.dll` (`native/build.bat` builds it for each version). Their shader source isn't part of this repository.
 
 ## Credits
 

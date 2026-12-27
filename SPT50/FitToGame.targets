@@ -1,0 +1,121 @@
+<Project>
+
+  <!-- After the compiler, so that Shared can stay plain C#. In this game a plugin sees the game's objects through wrappers:
+       - "x is Light", "x as Light", "(Light)x" with a type of the game's go to GiUnity.AsGame: C#'s own only know the wrapper's type.
+       - new Dictionary<Light, ...>() / new HashSet<Light>() go to GiUnity.Table / Set: keys are the game's objects, not the wrappers.
+       - Every call of a UnityEngine maths function that Source\PlainMaths.cs has a plain copy of goes to that copy.
+       What it cannot fit is a build error. -->
+  <UsingTask TaskName="FitToGame" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Library ParameterType="System.String" Required="true" />
+      <References ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Reference Include="$(LoaderFolder)\Mono.Cecil.dll" />
+      <Reference Include="netstandard" />
+      <Using Namespace="System.Collections.Generic" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Using Namespace="Mono.Cecil" />
+      <Using Namespace="Mono.Cecil.Cil" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var resolver = new DefaultAssemblyResolver();
+        foreach (string folder in References.Select(reference => Path.GetDirectoryName(reference.GetMetadata("FullPath"))).Distinct()) resolver.AddSearchDirectory(folder);
+        using (resolver)
+        using (ModuleDefinition module = ModuleDefinition.ReadModule(new MemoryStream(File.ReadAllBytes(Library)), new ReaderParameters { AssemblyResolver = resolver }))
+        {
+            // the game's objects: classes that derive from the wrappers' base (that one itself is plain C#)
+            const string Wrapper = "Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase";
+            var known = new Dictionary<string, bool>();
+            Func<TypeReference, bool> ofGame = type =>
+            {
+                if (type == null || type.IsGenericParameter || type.IsArray || type.IsByReference || type.FullName == Wrapper) return false;
+                bool yes;
+                if (known.TryGetValue(type.FullName, out yes)) return yes;
+                TypeDefinition at = type.Resolve();
+                if (at == null) throw new InvalidOperationException("FitToGame: " + type.FullName + " was not found.");
+                while (at != null && at.FullName != Wrapper) at = at.BaseType != null ? at.BaseType.Resolve() : null;
+                return known[type.FullName] = at != null;
+            };
+            TypeDefinition helpers = module.Types.Single(type => type.Name == "GiUnity"), plain = module.Types.Single(type => type.Name == "PlainMaths");
+            Func<string, IEnumerable<TypeReference>, MethodReference> helper = (name, arguments) =>
+            {
+                var method = new GenericInstanceMethod(helpers.Methods.Single(candidate => candidate.Name == name));
+                foreach (TypeReference argument in arguments) method.GenericArguments.Add(argument);
+                return method;
+            };
+            Func<string, IEnumerable<string>, string> key = (name, parameters) => name + "(" + string.Join(",", parameters) + ")";
+            Dictionary<string, MethodDefinition> copies = plain.Methods.Where(method => method.IsPublic)
+                .ToDictionary(method => key(method.Name, method.Parameters.Select(p => p.ParameterType.FullName)) + method.ReturnType.FullName);
+            var left = new SortedSet<string>();
+            int maths = 0, casts = 0, tables = 0;
+            var types = new Stack<TypeDefinition>(module.Types);
+            while (types.Count > 0)
+            {
+                TypeDefinition type = types.Pop();
+                foreach (TypeDefinition nested in type.NestedTypes) types.Push(nested);
+                foreach (MethodDefinition method in type.Methods.Where(candidate => candidate.HasBody))
+                foreach (Instruction step in method.Body.Instructions)
+                {
+                    if ((step.OpCode == OpCodes.Isinst || step.OpCode == OpCodes.Castclass) && ofGame((TypeReference)step.Operand))
+                    {
+                        if (step.OpCode == OpCodes.Castclass)
+                        {
+                            Log.LogError("FitToGame: " + method.FullName + " casts to " + step.Operand + ": write \"as\".");
+                            continue;
+                        }
+                        step.OpCode = OpCodes.Call;
+                        step.Operand = helper("AsGame", new[] { (TypeReference)step.Operand });
+                        casts++;
+                        continue;
+                    }
+                    var called = step.Operand as MethodReference;
+                    if (called == null) continue;
+                    var collection = called.DeclaringType as GenericInstanceType;
+                    if (step.OpCode == OpCodes.Newobj && collection != null && (collection.Name == "Dictionary`2" || collection.Name == "HashSet`1") && ofGame(collection.GenericArguments[0]))
+                    {
+                        bool made = called.Parameters.Any(parameter => parameter.ParameterType.Name == "IEqualityComparer`1");
+                        if (made) continue;
+                        if (called.Parameters.Count > 0)
+                        {
+                            Log.LogError("FitToGame: " + method.FullName + " makes a " + collection.FullName + " with arguments: only the empty one is known.");
+                            continue;
+                        }
+                        step.OpCode = OpCodes.Call;
+                        step.Operand = helper(collection.Name == "HashSet`1" ? "Set" : "Table", collection.GenericArguments);
+                        tables++;
+                        continue;
+                    }
+                    if (called.DeclaringType.Namespace != "UnityEngine" || !called.DeclaringType.IsValueType) continue;
+                    {
+                        bool made = step.OpCode == OpCodes.Newobj, constructor = called.Name == ".ctor";
+                        string of = called.DeclaringType.FullName, name = called.DeclaringType.Name + "_" + (made ? "new" : constructor ? "ctor" : called.Name);
+                        IEnumerable<string> parameters = called.Parameters.Select(p => p.ParameterType.FullName);
+                        if (called.HasThis && !made) parameters = new[] { of + "&" }.Concat(parameters);
+                        MethodDefinition copy;
+                        if (!copies.TryGetValue(key(name, parameters) + (made ? of : called.ReturnType.FullName), out copy))
+                        {
+                            left.Add(name);
+                            continue;
+                        }
+                        if (type == plain) throw new InvalidOperationException("PlainMaths calls " + of + "." + called.Name + ": it would call itself.");
+                        step.OpCode = OpCodes.Call;
+                        step.Operand = copy;
+                        maths++;
+                    }
+                }
+            }
+            if (Log.HasLoggedErrors) return false;
+            module.Write(Library);
+            Log.LogMessage(MessageImportance.High, "  FitToGame: " + casts + " type tests, " + tables + " tables, " + maths + " maths calls fitted. Maths still the game's: " + string.Join(", ", left));
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="FitToGame" AfterTargets="CoreCompile" Inputs="@(IntermediateAssembly)" Outputs="$(IntermediateOutputPath)FitToGame.done">
+    <FitToGame Library="@(IntermediateAssembly->'%(FullPath)')" References="@(ReferencePath)" />
+    <Touch Files="$(IntermediateOutputPath)FitToGame.done" AlwaysCreate="true" />
+  </Target>
+
+</Project>

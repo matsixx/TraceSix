@@ -3928,7 +3928,12 @@ static void __stdcall OnRenderEvent(int eventId)
 RT_EXPORT void* RtGetRenderEventFunc() { return (void*)&OnRenderEvent; }
 // What the C# side must match (GiRt.ApiVersion): raised whenever an export's arguments or an event's meaning change.
 // An older DLL has no such export: GiRt finds that and leaves the ray tracing off.
+// (SPT50 is set by build.bat for the DLL of that version, which has GISixReadback.h's exports too)
+#ifdef SPT50
+RT_EXPORT int RtApiVersion() { return 36; }
+#else
 RT_EXPORT int RtApiVersion() { return 35; }
+#endif
 // 1: the looks for glass go through the whole map's top level instead of the glass's own (SixBench's comparison)
 RT_EXPORT void RtGlassWhole(int on) { gGlassWhole.store(on); }
 RT_EXPORT void RtSetVerbose(int on) { gVerbose = on; }
@@ -4173,3 +4178,6 @@ RT_EXPORT int RtPopLog(char* buf, int cap)
 }
 
 #include "GISixRTTimer.h"   // "Log GPU Time": timestamps on the game's own device
+#ifdef SPT50
+#include "GISixReadback.h"   // textures and buffers read back without waiting for the GPU
+#endif

@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- SPT 5.0 -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <DefineConstants>$(DefineConstants);SPT50</DefineConstants>
+    <OutputPath>..\bin\$(Configuration)\SPT50\</OutputPath>
+    <Optimize>true</Optimize>
+    <GameFolder>F:\SPT5.0</GameFolder>
+    <LoaderFolder>$(GameFolder)\BepInEx\core</LoaderFolder>
+    <InteropFolder>$(GameFolder)\BepInEx\interop</InteropFolder>
+  </PropertyGroup>
+
+  <!-- References come from an SPT 5.0 install that was started once (BepInEx\interop is made on the first start). -->
+  <ItemGroup>
+    <Reference Include="$(LoaderFolder)\BepInEx.Core.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\BepInEx.Unity.IL2CPP.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\Il2CppInterop.Runtime.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\Il2CppInterop.Common.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\0Harmony.dll" Private="false" />
+    <Reference Include="$(LoaderFolder)\SemanticVersioning.dll" Private="false" />
+    <Reference Include="$(GameFolder)\BepInEx\plugins\sptushonka\SPTushonka.Reflection.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\Il2Cppmscorlib.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\Il2CppSystem.Core.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\Assembly-CSharp.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\RenderStack.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\CoreServices.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\Comfort.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\Comfort.Unity.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.AssetBundleModule.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.PhysicsModule.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.TerrainModule.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.InputLegacyModule.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\UnityEngine.AnimationModule.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\PerfectCulling.Runtime.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\PerfectCulling.Core.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\PerfectCulling.Shared.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\ObjectCulling.dll" Private="false" />
+  </ItemGroup>
+
+  <!-- What the shared code has as plain C# is fitted to this game's objects after the compiler. -->
+  <Import Project="FitToGame.targets" />
+
+  <!-- The shader bundle goes to plugins\TraceSix\Assets\tracesix. 4.1 and 5.0 have a bundle and a native DLL of their own. -->
+  <Target Name="DeployToGame" AfterTargets="Build" Condition="'$(DeployMod)' == 'true' And Exists('$(GameFolder)\BepInEx\plugins\TraceSix')">
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(GameFolder)\BepInEx\plugins\TraceSix" />
+    <Message Importance="high" Text="==&gt; TraceSix.dll deployed to $(GameFolder)\BepInEx\plugins\TraceSix" />
+  </Target>
+
+</Project>
