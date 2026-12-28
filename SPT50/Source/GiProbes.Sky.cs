@@ -7,6 +7,7 @@
 // See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
 
 using System.Collections.Generic;
+using RenderStackStructure.PbrSkyStructure;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -30,6 +31,30 @@ namespace TraceSix.Source
             }
             if (_sun != null) Plugin.LogDetail("[TraceSix] Sun light: '" + _sun.name + "' (" + how + ").");
             else Plugin.MyLog.LogInfo("[TraceSix] No sun light found: the volumes get sky light only.");
+        }
+
+        // Zones of a map can change the sky's settings and the sun while the camera is in them (the game's volumes). False = that
+        // has changed since the last call: what the light does then is not the time of day's doing.
+        private static PbrSkySettings _zoneSky;
+        private static SunSettings _zoneSun;
+        private struct SunSettings { public float power; public Color sun, light; }
+
+        private static bool ZoneSame()
+        {
+            PbrSky sky = GiSky.Found ? GiSky.Open : null;
+            if (sky == null) return true;
+            PbrSkySettings skyNow = sky._lighting._current;
+            SkyVolumeValues sun = sky._sky;
+            var sunNow = new SunSettings { power = sun.SunIntensity._current, sun = sun.SunColor._current, light = sun.LightColor._current };
+            bool same = Same(ref skyNow, ref _zoneSky) && Same(ref sunNow, ref _zoneSun);
+            _zoneSky = skyNow;
+            _zoneSun = sunNow;
+            return same;
+        }
+
+        private static unsafe bool Same<T>(ref T a, ref T b) where T : unmanaged
+        {
+            fixed (T* one = &a, two = &b) return System.MemoryExtensions.SequenceEqual(new System.ReadOnlySpan<byte>(one, sizeof(T)), new System.ReadOnlySpan<byte>(two, sizeof(T)));
         }
 
         //--- snow --------------------------------------------------------------------------------------------

@@ -156,6 +156,9 @@ namespace TraceSix.Source
         private static float Lum(ushort[] px, int at) =>
             0.3f * Mathf.HalfToFloat(px[at]) + 0.6f * Mathf.HalfToFloat(px[at + 1]) + 0.1f * Mathf.HalfToFloat(px[at + 2]);
 
+        // (the shader's DayOfSky)
+        private static bool OfSky(ushort a) => Mathf.HalfToFloat(a) >= 1f && Mathf.HalfToFloat(a) < 2f;
+
         private static void Report(CellCheck k)
         {
             int laid = 0, hit = 0, sky = 0, unanswered = 0, odd = 0, skyRt = 0, skyVox = 0;
@@ -173,8 +176,8 @@ namespace TraceSix.Source
                 else odd++;
                 float a = Lum(k.rt, at), v = Lum(k.vox, at);
                 rt += a; vox += v; apart += Math.Abs(a - v);
-                if (Mathf.HalfToFloat(k.rt[at + 3]) > 0.9f) skyRt++;
-                if (Mathf.HalfToFloat(k.vox[at + 3]) > 0.9f) skyVox++;
+                if (OfSky(k.rt[at + 3])) skyRt++;
+                if (OfSky(k.vox[at + 3])) skyVox++;
             }
             if (laid == 0) { Plugin.LogDetail("[TraceSix] Ray-Traced Light Cells check: no cell shot rays in that update."); return; }
             Plugin.LogDetail("[TraceSix] Ray-Traced Light Cells check: " + laid + " rays laid out; the D3D12 side answered " + (hit + sky)

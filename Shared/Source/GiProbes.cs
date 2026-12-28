@@ -680,6 +680,7 @@ namespace TraceSix.Source
         {
             _fresh = true;
             _sun = null;
+            ForgetDay();
 #if SPT41
             _snowTexture = null;
 #else
@@ -813,7 +814,7 @@ namespace TraceSix.Source
                     _litNoiseIds = new RenderTargetIdentifier[7];
                     for (int f = 0; f < 6; f++) _litNoiseIds[f] = _lit[f];
                     _litNoiseIds[6] = _noiseFlat;
-                    if (!_noiseOk) Plugin.MyLog.LogWarning("[TraceSix] Calm Noisy Light Cells: the cells' noise texture could not be made: every cell takes the same share of each update.");
+                    if (!_noiseOk) Plugin.MyLog.LogWarning("[TraceSix] The light cells' noise texture could not be made: no Calm Noisy Light Cells, and the bounced light follows nightfall and daybreak slowly.");
                     _putRT = Flat("TraceSix Slab Put", w, NY, RenderTextureFormat.R8);
                     _pick = new Texture2D(w, NY, TextureFormat.RGBA32, false, true)
                         { name = "TraceSix Redo List", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave };
@@ -1086,6 +1087,7 @@ namespace TraceSix.Source
             Grid g = _g[c];
             Vector3 cp = cam.transform.position;
             UpdateSun();
+            Daylight(cp);
 #if SPT41
             UpdateSnow();
 #else
@@ -1135,16 +1137,18 @@ namespace TraceSix.Source
             bool aim = _aimOk;
             _cb.SetGlobalFloat(IdCellAimOn, aim ? 1f : 0f);
             _cb.SetGlobalFloat(IdCellRays, GiConfig.CellRays.Value == 16 ? 16f : RayW * RayH);
-            bool calm = _noiseOk && _scatterNow && GiConfig.CellNoise.Value;
-            if (calm && !_noiseWas)
+            // What is kept of each cell beside its light: its noise ("Calm Noisy Light Cells") and what part of its light is the day's
+            bool kept = _noiseOk && _scatterNow;
+            var cellNoise = new Vector4(kept ? 1f : 0f, GiConfig.CellNoise.Value ? CalmNoise : float.MaxValue, LeastShare, 0f);
+            if (kept && !_noiseWas)
             {
-                // switched on: what it held (if anything) may be another cell's by now - every cell starts its noise again
+                // newly made: every cell starts its own
                 _cb.SetRenderTarget(new RenderTargetIdentifier(_noise, 0, CubemapFace.Unknown, RenderTargetIdentifier.AllDepthSlices));
                 _cb.ClearRenderTarget(false, true, Color.clear);
             }
-            _noiseWas = calm;
-            _cb.SetGlobalVector(IdCellNoise, new Vector4(calm ? 1f : 0f, CalmNoise, LeastShare, 0f));
-            if (calm) _cb.SetGlobalTexture(IdCellNoiseVol, _noise);
+            _noiseWas = kept;
+            _cb.SetGlobalVector(IdCellNoise, cellNoise);
+            if (kept) _cb.SetGlobalTexture(IdCellNoiseVol, _noise);
             Shader.SetGlobalFloat(IdSealFar, GiConfig.SealFar.Value ? 1f : 0f);   // "Seal Far Interiors": STATE / REFILL's Dead, the lookup
             // The cells' rays switched between the voxels and the real triangles ("Ray-Traced Light Cells", or the
             // D3D12 side becoming ready after the cells were filled): all of them relearn.
@@ -1221,8 +1225,8 @@ namespace TraceSix.Source
                 cb.SetGlobalFloat(IdRest, 1f);
                 cb.SetGlobalFloat(IdCellAimOn, aim ? 1f : 0f);
                 cb.SetGlobalFloat(IdCellRays, GiConfig.CellRays.Value == 16 ? 16f : RayW * RayH);
-                cb.SetGlobalVector(IdCellNoise, new Vector4(calm ? 1f : 0f, CalmNoise, LeastShare, 0f));
-                if (calm) cb.SetGlobalTexture(IdCellNoiseVol, _noise);
+                cb.SetGlobalVector(IdCellNoise, cellNoise);
+                if (kept) cb.SetGlobalTexture(IdCellNoiseVol, _noise);
                 cb.SetGlobalVector(IdWake, _wake);
                 cb.SetGlobalVector(IdWakeLamp, wakeLamp);
                 cb.SetGlobalVector(IdNewMin, new Vector4(g.min.x, g.min.y, g.min.z, young));
@@ -1234,7 +1238,7 @@ namespace TraceSix.Source
                 GiGpuTimer.Pass(cb, timed, "lighting the rays' ends");
                 for (int again = !whole ? 0 : 1; again > 0; again--)
                 {
-                    cb.SetRenderTarget(calm ? _litNoiseIds : _litIds, _lit[0]); // all six facings of the listed cells (and their noise)
+                    cb.SetRenderTarget(kept ? _litNoiseIds : _litIds, _lit[0]); // all six facings of the listed cells (and what is kept beside)
                     cb.DrawProcedural(Matrix4x4.identity, _mat, _pLightAll, MeshTopology.Triangles, 3);
                 }
                 GiGpuTimer.Pass(cb, timed, "cell visibility");
@@ -1263,7 +1267,7 @@ namespace TraceSix.Source
                     cb.SetRenderTarget(_putRT);                                 // ... each to its own place in the volume
                     cb.SetRandomWriteTarget(3, _amb);
                     if (aim) cb.SetRandomWriteTarget(5, _aim);
-                    if (calm)
+                    if (kept)
                     {
                         cb.SetGlobalTexture(IdLitNoise, _noiseFlat);
                         cb.SetRandomWriteTarget(7, _noise);
@@ -3045,6 +3049,8 @@ namespace TraceSix.Source
             Color col = lit ? _sun.color * _sun.intensity : Color.black;
             Shader.SetGlobalVector(IdSunDir, new Vector4(d.x, d.y, d.z, lit ? 1f : 0f));
             Shader.SetGlobalVector(IdSunColor, new Vector4(col.r, col.g, col.b, 0f));
+            _dayTo = d;
+            _dayLight = new Vector3(col.r, col.g, col.b);
         }
 
         //--- log ---------------------------------------------------------------------------------------------

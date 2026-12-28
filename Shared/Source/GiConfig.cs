@@ -165,7 +165,7 @@ namespace TraceSix.Source
                 new AcceptableValueList<int>(8, 12)));
             Layers = cfg.Bind(G, "Light Update Rate", 1, Basic(
                 "How much of the light is recalculated every frame. Higher costs more; lower is cheaper, and the light then "
-                + "takes longer to settle after something changes (walking into a new area, the time of day).", 95,
+                + "takes longer to settle after something changes (walking into a new area).", 95,
                 new AcceptableValueList<int>(1, 2, 4, 8)));
             Lamps = cfg.Bind(G, "Lamp Light", true, Basic(
                 "The map's lamps bounce their light too, and walls between a lamp and a surface block it. Off = sun and sky "
@@ -256,9 +256,8 @@ namespace TraceSix.Source
             CellNoise = cfg.Bind(G, "Calm Noisy Light Cells", true, Advanced(
                 "Where a light cell's updates disagree a lot - a dark room or garage lit through a few openings, where only a "
                 + "few of its rays reach the bright outside - each update counts for less, down to a quarter, so the bounced "
-                + "light there stops boiling. The light there then follows slow changes (clouds over the sun, the time of day) "
-                + "up to four times slower; a lamp switched or a door moved is still followed at once. Off = every cell takes "
-                + "the same share of each update.", 76));
+                + "light there stops boiling. The time of day, clouds over the sun, a lamp switched and a door moved are "
+                + "still followed at once. Off = every cell takes the same share of each update.", 76));
             SealFar = cfg.Bind(G, "Seal Far Interiors", true, Advanced(
                 "Light cells in the empty space under the map count as solid ground; an indoor surface takes no light from cells "
                 + "of another storey (a floor or ceiling between them) - where that leaves it no 8 m cell, the 2 m cells light it, past "

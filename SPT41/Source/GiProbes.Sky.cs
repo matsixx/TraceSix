@@ -37,6 +37,9 @@ namespace TraceSix.Source
             else Plugin.MyLog.LogInfo("[TraceSix] No sun light found: the volumes get sky light only.");
         }
 
+        // Whether the sky's settings are as at the last call (SPT 5.0's map zones change them).
+        private static bool ZoneSame() => true;
+
         //--- snow --------------------------------------------------------------------------------------------
 
         // The game paints its snow over the picture (SnowWetRenderer), so the materials and voxels our rays read have none: the

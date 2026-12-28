@@ -2,8 +2,8 @@
 
   <!-- For both projects, SPT41 and SPT50. The version numbers stand only here: SPT 5.0 has its own major version. -->
   <PropertyGroup>
-    <ModVersion>2.0.0</ModVersion>
-    <ModVersion Condition="$(MSBuildProjectDirectory.EndsWith('SPT41'))">1.2.3</ModVersion>
+    <ModVersion>2.0.1</ModVersion>
+    <ModVersion Condition="$(MSBuildProjectDirectory.EndsWith('SPT41'))">1.2.4</ModVersion>
     <AssemblyName>TraceSix</AssemblyName>
     <RootNamespace>TraceSix</RootNamespace>
     <AssemblyVersion>$(ModVersion)</AssemblyVersion>
