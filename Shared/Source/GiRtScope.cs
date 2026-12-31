@@ -53,7 +53,7 @@ namespace TraceSix.Source
             IdRtCamPos = Shader.PropertyToID("_GiRtCamPos"), IdFacingFit = Shader.PropertyToID("_GiFacingFit"),
             IdSunDir = Shader.PropertyToID("_GiSunDir"), IdSunP = Shader.PropertyToID("_GiRtSunP"), IdSunHold = Shader.PropertyToID("_GiRtSunHold"), IdSunGrid = Shader.PropertyToID("_GiRtSunGrid"),
             IdSunRaw = Shader.PropertyToID("_GiRtSunRaw"), IdSunHist = Shader.PropertyToID("_GiRtSunHist"), IdSunTex = Shader.PropertyToID("_GiRtSunTex"),
-            IdSunSkipAway = Shader.PropertyToID("_GiRtSunSkipAway"),
+            IdSunSkipAway = Shader.PropertyToID("_GiRtSunSkipAway"), IdSunSave = Shader.PropertyToID("_GiRtSunSave"),
             IdPrevUV = Shader.PropertyToID("_GiRtPrevUV"), IdPrevW2V = Shader.PropertyToID("_GiRtPrevW2V"),
             IdLampHist = Shader.PropertyToID("_GiRtLampHist"), IdLampM2Hist = Shader.PropertyToID("_GiRtLampM2Hist"), IdLampP = Shader.PropertyToID("_GiRtLampP"),
             IdShDn = Shader.PropertyToID("_GiRtShDn"), IdLampTop3 = Shader.PropertyToID("_GiRtLampTop3"),
@@ -277,6 +277,7 @@ namespace TraceSix.Source
             if (sunOn)
             {
                 rc.SetGlobalFloat(IdSunSkipAway, GiTest.SunSkip);
+                rc.SetGlobalVector(IdSunSave, Vector4.zero);   // (every pixel its ray: the main view's shadow says nothing here)
                 rc.SetRenderTarget(_sunO);
                 rc.DrawProcedural(Matrix4x4.identity, _mat, _passSunRays, MeshTopology.Triangles, 3);
             }

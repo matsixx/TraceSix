@@ -60,11 +60,12 @@ explains itself in the menu. The tables below are the basic view; tick **Advance
 | Detail Height | 12 | How far above and below you the finest light reaches, in metres (8 = cheaper). |
 | Light Update Rate | 1 | How much of the light is recalculated every frame. Lower is cheaper but settles slower. |
 | Lamp Light | On | The map's lamps bounce their light too. |
+| Map Fill Lights | 0.3 | How much is left of the soft, shadowless lights a map has to stand for bounced light (nearly all on the Lab). 1 = as in the game, 0 = none. |
 | Moving Lights | On | Flashlights bounce their light too. |
 | Indirect Light In Scopes | On | Scopes get the bounced light. |
 | VR Support | On | Runs the mod in VR. |
 | Share Light Between Eyes | On | VR: the right eye takes the left eye's light where both see the same surface. A little cheaper. Needs Steady Indirect Light (Advanced). |
-| Maps Without Indirect Light | laboratory,labyrinth | Maps the mod stays off on. The Lab and the Labyrinth are lit by lamps alone and look as intended with the game's own light. (SPT 5.0 has more versions of the Lab: laboratory_dark and laboratory_event are in the list there.) |
+| Maps Without Indirect Light | (empty) | Maps the mod stays off on, by the game's own names, separated by commas (for example laboratory,labyrinth). |
 | Glowing Surfaces Give Light | On | Signs, screens and other glowing surfaces light what is around them. |
 | String Lights Give Light | On | The Christmas string lights light what is around them, while they are lit. |
 | String Lights Strength | 1 | How bright that light is. |
@@ -179,6 +180,7 @@ If you need frames back:
 
 - The ray-traced light, sun and lamp shadows, AO and reflections are flatscreen only. In VR (and its scope) the bounced light comes from the voxel light.
 - Factory, the Lab and the Labyrinth never use ray-traced sun shadows. Those maps keep the game's own sun shadows.
+- The Lab and the Labyrinth get no sky light, as in the game: their lamps and glowing surfaces light them.
 - In the ray-traced scene: characters within 40 m (16 at most) only with Trace Characters, loose loot only with Trace Loose Loot, no grass.
 - When you walk into a new area the bounced light takes a moment to settle.
 

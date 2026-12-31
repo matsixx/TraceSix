@@ -37,7 +37,13 @@ namespace TraceSix.Source
         private static Material _mat;
         private static int _pass = -1, _lensPass = -1;
         private static bool _saidMissing, _saidLensMissing, _said, _saidLens;
+        private static bool _mapRead;   // _panes is whole
         private static bool _panesNow, _lensNow;   // (this frame: the panes' rays wanted, the scope glass's)
+        // With no glass wanting rays the rows stay a while, empty, and as long as the held gun has scope glass: making the ray
+        // textures anew each time a scope is raised stalls both devices
+        private const int KeepFrames = 600;
+        private static int _wantedAt = -KeepFrames;
+        private static RenderTexture _emptyIn;   // the ray starts whose rows were emptied for that
         private static readonly int IdTris = Shader.PropertyToID("_GiGameGlassTris"), IdRayCam = Shader.PropertyToID("_GiGameGlassRayCam"),
             IdRayGrid = Shader.PropertyToID("_GiGameGlassRayGrid"), IdRt = Shader.PropertyToID("_GiGameGlassRt"),
             IdRtCam = Shader.PropertyToID("_GiGameGlassRtCam"), IdRtLight = Shader.PropertyToID("_GiGameGlassRtLight"),
@@ -49,6 +55,7 @@ namespace TraceSix.Source
         {
             _panes.Clear();
             _paneIds.Clear();
+            _mapRead = false;
             _tris?.Release();
             _tris = null;
             _triVerts = 0;
@@ -60,17 +67,30 @@ namespace TraceSix.Source
         // VoxelScene.Add, for submesh sub of a renderer drawn at its finest detail and seen in the picture
         internal static void Consider(MeshRenderer r, int sub, Material m)
         {
-            if (!GiConfig.RtTest.Value || !GiConfig.RtGameGlassRefl.Value || !GiGameGlassShading.Draws(m)) return;
+            if (!GiGameGlassShading.Draws(m)) return;
             if (_paneIds.Add((long)r.GetInstanceID() * 64 + sub)) _panes.Add(GiGlass.NewPane(r, sub, m));
         }
 
-        // VoxelScene, once the map is read: the panes' triangles into the buffer
+        // VoxelScene, once the map is read
         internal static void Build()
+        {
+            _mapRead = true;
+            Ready();
+        }
+
+        // GiRt.Tick, every frame it traces: the buffer is made when it is first needed (Ray Tracing or this setting switched on
+        // during the raid too)
+        internal static void Ready()
+        {
+            if (_mapRead && _panes.Count > 0 && GiConfig.RtTest.Value && GiConfig.RtGameGlassRefl.Value) Make();
+        }
+
+        // The panes' triangles into the buffer
+        private static void Make()
         {
             _tris?.Release();
             _tris = null;
             _triVerts = 0;
-            if (_panes.Count == 0) return;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var pts = new List<Vector3>();
             int used = 0, unread = 0, outside = 0;
@@ -122,7 +142,12 @@ namespace TraceSix.Source
                     Plugin.MyLog.LogWarning("[TraceSix] Real Scope Lens Reflections: the shader bundle has no LENSRAYS pass (an older Assets folder?) - the scope glass mirrors the voxel world.");
                 }
             }
-            return _panesNow || _lensNow;
+            if (_panesNow || _lensNow)
+            {
+                _wantedAt = Time.frameCount;
+                return true;
+            }
+            return _lensPass >= 0 && GiLens.Held || _o != null && Time.frameCount - _wantedAt < KeepFrames;
         }
 
         // picture pixels per ray, each way ("Game Glass Reflection Pixel Step")
@@ -143,9 +168,12 @@ namespace TraceSix.Source
         {
             int gw = GridW(w), gh = GridH(h);
             _placed = 0;
+            bool any = _panesNow || _lensNow;
+            if (!any && _emptyIn != null && _emptyIn == o) return;
             if (!Ensure(gw, gh)) return;
+            _emptyIn = any ? null : o;
             int layers = row + gh * Layers <= o.height ? Layers : 1;
-            rc.SetGlobalBuffer(IdTris, _tris);
+            if (_tris != null) rc.SetGlobalBuffer(IdTris, _tris);
             rc.SetGlobalVector(IdRayCam, new Vector4(camPos.x, camPos.y, camPos.z, RayLength));
             rc.SetGlobalVector(IdRayGrid, new Vector4(gw, gh, w, h));
             for (int layer = 0; layer < layers; layer++)
@@ -160,12 +188,14 @@ namespace TraceSix.Source
                 rc.CopyTexture(_o, 0, 0, 0, 0, gw, gh, o, 0, 0, 0, row + layer * gh);
                 rc.CopyTexture(_d, 0, 0, 0, 0, gw, gh, d, 0, 0, 0, row + layer * gh);
             }
+            if (!any) return;
             _placed = layers;
+            if (_lensNow) GiLens.RaysPlaced();
             if (_lensNow && !_saidLens)
             {
                 _saidLens = true;
                 Plugin.LogDetail("[TraceSix] Real Scope Lens Reflections: " + GiLens.RaysInView + " scope glass(es) in view get traced mirror rays (one per "
-                    + Step + " x " + Step + " pixels, the voxel march where none reaches).");
+                    + Step + " x " + Step + " pixels, dark where none reaches).");
             }
             if (_panesNow && !_said)
             {
@@ -211,6 +241,7 @@ namespace TraceSix.Source
             foreach (RenderTexture rt in new[] { _o, _d })
                 if (rt != null) { rt.Release(); Object.Destroy(rt); }
             _o = _d = null;
+            _emptyIn = null;
             _gw = _gh = 0;
             GiRtGlassDenoise.Free();
         }

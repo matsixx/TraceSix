@@ -52,8 +52,10 @@ namespace TraceSix.Source
 
         internal static bool Wanted => GiConfig.RtCells.Value && GiConfig.RtTest.Value && !GiTest.RtOff && GiRt.Ready && GiRt.Func != IntPtr.Zero;
 
-        // Into cb in TRACE's place (the slab's states made, RAYMARK's stencil on ray). False = not this time: TRACE marches them.
-        internal static bool Trace(CommandBuffer cb, Material mat, RenderTexture ray, Vector3 camPos)
+        // In TRACE's place (the slab's states made, RAYMARK's stencil on ray): Start hands the rays over, Finish waits for them and
+        // lights their ends - the next frame in a redo over two frames, when they are long done. False = not this time: TRACE
+        // marches them.
+        internal static bool Start(CommandBuffer cb, Material mat, RenderTexture ray, Vector3 camPos)
         {
             if (!Wanted || !Ensure(mat, ray))
             {
@@ -84,10 +86,21 @@ namespace TraceSix.Source
             cb.DrawProcedural(Matrix4x4.identity, mat, _passRays, MeshTopology.Triangles, 3);
             cb.SetRenderTarget(_hit);
             cb.ClearRenderTarget(false, true, new Color(-2f, 0f, 0f, 0f));   // (unanswered: CELLSHADE marches it through the voxels)
-            GiGpuTimer.Pass(cb, GiProbes.RedoTimed, "rays: RT cells, traced on the D3D12 side (waited for)");
             cb.IssuePluginEvent(GiRt.Func, 60 + slot);
-            cb.IssuePluginEvent(GiRt.Func, 64 + slot);
-            GiGpuTimer.Pass(cb, GiProbes.RedoTimed, "rays: RT cells, lit where they ended");
+            _started = slot;
+            _ref = new Vector4(camPos.x, camPos.y, camPos.z, RayLength);
+            return true;
+        }
+
+        private static int _started;
+        private static Vector4 _ref;
+
+        internal static void Finish(CommandBuffer cb, Material mat, RenderTexture ray, string timed)
+        {
+            GiGpuTimer.Pass(cb, timed, "rays: RT cells, traced on the D3D12 side (waited for)");
+            cb.IssuePluginEvent(GiRt.Func, 64 + _started);
+            GiGpuTimer.Pass(cb, timed, "rays: RT cells, lit where they ended");
+            cb.SetGlobalVector(IdRef, _ref);
             cb.SetGlobalTexture(IdO, _o);
             cb.SetGlobalTexture(IdD, _d);
             cb.SetGlobalTexture(IdHit, _hit);
@@ -97,16 +110,15 @@ namespace TraceSix.Source
             if (GiProbes.RayDist != null) cb.SetRenderTarget(GiMrt.Of(ray, GiProbes.RayDist), ray);   // (and how far each went: "Cell Visibility")
             else cb.SetRenderTarget(ray);
             cb.DrawProcedural(Matrix4x4.identity, mat, _passShade, MeshTopology.Triangles, 3);
-            GiGpuTimer.Pass(cb, GiProbes.RedoTimed, "rays: RT cells, planes");
+            GiGpuTimer.Pass(cb, timed, "rays: RT cells, planes");
             cb.SetGlobalFloat(IdPlaneOn, Visibility && Planes(cb, mat, ray) ? 1f : 0f);
             if (GiConfig.DebugLog.Value && _check == null && ++_checkRuns >= CheckEvery) { _checkRuns = 0; Check(cb, mat, ray); }
             if (!_said && GiConfig.DebugLog.Value)   // (Debug Log ticked mid-raid still gets it)
             {
                 _said = true;
                 Plugin.LogDetail("[TraceSix] Ray-Traced Light Cells: the light cells' rays traced against the map's triangles (" + ray.width + " x " + ray.height
-                    + " ray slots an update, " + RayLength.ToString("F0") + " m long" + (tex ? ", the materials' colours" : ", the voxels' colours") + ").");
+                    + " ray slots an update, " + RayLength.ToString("F0") + " m long).");
             }
-            return true;
         }
 
         // Debug Log: every CheckEvery updates, what the cells' rays brought back read back and set against the voxel march on the

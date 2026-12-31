@@ -25,6 +25,7 @@ namespace TraceSix.Source
         public static bool NoIndoor;     // no interior volumes (every place outdoors - the light is wrong indoors meanwhile)
         public static int VolUpTo;       // the update's stages left out: 1 worked out only, 2 states, 3 + marks, 4 + rays
         public static int VolTwice;      // 2 = the rays shot a second time
+        public static int CellHurry;              // traced light cells: 1 = a whole redo every frame, -1 = every other frame, 0 = the first while the light settles
         public static int NoHit;         // where a ray ends: 1 nothing worked out, 2 no sun, 3 no cell read
         public static bool HitFull;      // a ray's end gets the whole lookup, whatever Ray Ends Read The Nearest Cell says
         // The ray-traced light (GiRtCamera), when it lights the picture:
@@ -297,6 +298,7 @@ namespace TraceSix.Source
             RtShadowRays = -1;
             RtNoRefl = RtReflOneCell = RtNoGameGlassRefl = RtNoGlassBehind = RtReflSpotty = RtNoGlassDenoise = RtNoLensRays = RtNoTex = RtNoSun = RtNoSpread = RtOldDenoise = RtUnguided = RtNoShadowGuide = RtEdge8 = RtGuideFrames = NearerFacing = false;
             Twice = VolUpTo = VolTwice = NoHit = RtRays = 0;
+            CellHurry = 0;
             Edge = -1;
             EyesShare = -1;
             switch (setUp)

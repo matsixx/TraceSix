@@ -85,6 +85,7 @@ namespace TraceSix.Source
         private static int _lampAt;
 
         internal static bool RaysOwnLamps => _raysOwn;
+        internal static bool IsDark(Texture cookie) => _darkCookie != null && cookie == _darkCookie;
 
         // A camera that traces no lamp rays of its own (the scope's, GiRtScope) while the rays own the lamps: the game's
         // shadow maps of the lamps taken back while it renders - on before it culls, off after it rendered. False: nothing given.

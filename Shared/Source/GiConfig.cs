@@ -19,7 +19,7 @@ namespace TraceSix.Source
     // "Show Ray Traced Light": Split = ray-traced on the left half, the voxel light on the right.
     public enum RtViewMode { Off, Full, Split, AmbientOcclusion, Albedo, AlbedoVsGame, Sources, Guided, ShadowGuide, History }
     public enum RtAoMode { Off, ScreenSpace, RayTraced }
-    public enum RtShadowRaysMode { Full, Quarter }
+    public enum RtShadowRaysMode { Full, Half, Quarter }
     // Debug "Glass View": one term of the see-through glass alone (TraceSixProbes GLASS)
     public enum GlassViewMode { Off, SunShadow, IndirectLight, ProbeAmbient, Reflections, SunLight, Fog, Lamps }
     // Debug "Show Lookup Path" (TraceSixProbes GRIDS, _GiPathView)
@@ -34,6 +34,7 @@ namespace TraceSix.Source
         public static ConfigEntry<bool> Enabled;
         public static ConfigEntry<KeyboardShortcut> ToggleKey;
         public static ConfigEntry<float> Strength;
+        public static ConfigEntry<float> AreaFills;      // GiAreaFills
         public static ConfigEntry<bool> SkyFromCloudSix;
         public static ConfigEntry<int> Reach, Height, Layers, Steady;
         public static ConfigEntry<bool> Smooth, Between, Lamps, Moving, Scopes, VrSupport, ShareEyes, Glow, CellVis;
@@ -170,6 +171,10 @@ namespace TraceSix.Source
             Lamps = cfg.Bind(G, "Lamp Light", true, Basic(
                 "The map's lamps bounce their light too, and walls between a lamp and a surface block it. Off = sun and sky "
                 + "only. The lamps' own direct light is the game's either way.", 94));
+            AreaFills = cfg.Bind(G, "Map Fill Lights", 0.3f, Basic(
+                "How much is left of the soft lights a map was given to stand for bounced light. They cast no shadows and shine through "
+                + "walls, on top of the bounced light of this mod. Nearly all of them are on the Lab. Lower = darker corners and clearer "
+                + "shadows there. 1 = as the game has them, 0 = none (saves up to 1 ms there).", 93, new AcceptableValueRange<float>(0f, 1f)));
             Moving = cfg.Bind(G, "Moving Lights", true, Basic(
                 "Flashlights bounce their light too - yours and the nearest few others that are on - following the light "
                 + "every frame. Costs something only while such a light is on near you. Needs Lamp Light.", 93));
@@ -185,10 +190,9 @@ namespace TraceSix.Source
                 + "looks the light up itself only where it can't (the outer edge of its view, around corners). Saves a little "
                 + "of the second eye's cost. Only while both eyes are drawn in a frame. Needs Steady Indirect Light. Off = each "
                 + "eye lit on its own.", 90));
-            SkipMaps = cfg.Bind(G, "Maps Without Indirect Light", GameValues.DarkMaps, Basic(
-                "Maps the mod stays off on, by the game's own map names, separated by commas (the log names the map at the "
-                + "start of every raid). The Lab and the Labyrinth are sealed and lit by lamps alone, and look as intended "
-                + "with the game's own fill light. Read when a raid starts.", 89));
+            SkipMaps = cfg.Bind(G, "Maps Without Indirect Light", "", Basic(
+                "Maps the mod stays off on, by the game's own map names, separated by commas, for example laboratory,labyrinth "
+                + "(the log names the map at the start of every raid). Empty = on everywhere. Read when a raid starts.", 89));
             Glow = cfg.Bind(G, "Glowing Surfaces Give Light", true, Basic(
                 "Glowing surfaces that have no lamp of their own - signs, screens, billboards, lit logos, Factory's daylit "
                 + "windows - give light too, bounced onto what is around them, as bright as the game draws them. The glow of "
@@ -355,7 +359,7 @@ namespace TraceSix.Source
                 + "The game's own sun shadow is then left to the grass. Needs Ray Tracing. Off = the game's own sun shadows.", 92));
             RtDirectLamps = cfg.Bind(R, "Ray-Traced Direct Lamp Shadows", true, Basic(
                 "The lamps' direct light shadowed by the real geometry: no lamp light through walls, shelves and floors. For the "
-                + "60 lamps nearest you; the ones past them are drawn as the game draws them. The game's lamp shadow maps are "
+                + "60 lamps that count most from where you are; the rest are drawn as the game draws them. The game's lamp shadow maps are "
                 + "then switched off and its fill lights beside a lit lamp go dark. Needs Ray Tracing. Off = the game's own "
                 + "lamp shadows and fill lights.", 91));
             // GiRtDynamic: the characters (and their give-back to the game's sun shadow); GiRtTrees: the sway and wind
@@ -398,8 +402,8 @@ namespace TraceSix.Source
             RtGameGlassRefl = cfg.Bind(R, "Ray-Traced Game Glass Reflections", true, Basic(
                 "What the game's windows and car windows reflect is traced against the map's real geometry (one ray per Game "
                 + "Glass Reflection Pixel Step), traced and lit as ReflectSix's ray-traced reflections are: the buildings, the room and the sky actually "
-                + "seen in that direction. Flat screen. Needs Ray Tracing and Game Window Glass Lit By TraceSix. Switching it on takes "
-                + "effect at the next raid; off takes effect at once. Off = the light cells and the sky from the mirror direction.", 85));
+                + "seen in that direction. Flat screen. Needs Ray Tracing and Game Window Glass Lit By TraceSix. "
+                + "Off = the light cells and the sky from the mirror direction.", 85));
             RtGameGlassStep = cfg.Bind(R, "Game Glass Reflection Pixel Step", 2, Basic(
                 "Ray-Traced Game Glass Reflections and the scope glass of Real Scope Lens Reflections: one ray per N x N pixels of "
                 + "glass. 2 = sharper reflections at about four times the rays of 4, 8 = a quarter of them, softer. Only pixels "
@@ -450,8 +454,9 @@ namespace TraceSix.Source
                 "The most trees bent by the wind at once, the nearest first; the rest sway as a whole. More costs a little GPU time "
                 + "each (their vertices moved and their ray-tracing structure refitted every other frame).", 73,
                 new AcceptableValueRange<int>(1, 32)));
-            RtLength = cfg.Bind(R, "Ray Length", 50f, Advanced(
-                "How far each ray looks, in metres. Past that, the light comes from the light cells. Longer costs more.", 72,
+            RtLength = cfg.Bind(R, "Ray Length", 200f, Advanced(
+                "How far each ray looks, in metres. Past that, the light comes from the light cells, which are coarser and less steady: with "
+                + "short rays, places far from their windows and openings are too dark and their light wanders.", 72,
                 new AcceptableValueRange<float>(1f, 200f)));
             RtHalf = cfg.Bind(R, "Half-Rate Tracing", true, Advanced(
                 "Each frame only half of the traced pixels trace a new ray, in a checkerboard that swaps every frame; the "
@@ -506,10 +511,11 @@ namespace TraceSix.Source
                 "The most short rays a ray's end casts to find a light cell it can really see (which keeps light from leaking "
                 + "through thin walls). Past the limit that point takes no cell light: a little darker in clutter, never a "
                 + "leak. Higher = brighter in clutter, costs more there. 0 = no limit.", 59, new AcceptableValueRange<int>(0, 20)));
-            RtShadowRays = cfg.Bind(R, "Shadow Rays", RtShadowRaysMode.Full, Advanced(
+            RtShadowRays = cfg.Bind(R, "Shadow Rays", RtShadowRaysMode.Half, Advanced(
                 "The ray-traced sun and lamp shadows. Full = a shadow ray from every pixel each frame; the sun's shadow is then blurred "
                 + "only over its real soft edge (wider the further it falls from what casts it) and held a few frames: sharp where a "
-                + "shadow meets what casts it, no trail behind a moving one. Quarter = one ray per 2 x 2 pixels, the four filled in over "
+                + "shadow meets what casts it, no trail behind a moving one. Half = every other pixel, swapping each frame: close to Full "
+                + "for half the rays. Quarter = one ray per 2 x 2 pixels, the four filled in over "
                 + "four frames: about a quarter of the rays, but moving shadows smear and their edges go jagged.", 58));
             RtShadowDn = cfg.Bind(R, "Denoise Ray-Traced Shadows", true, Advanced(
                 "The ray-traced sun and lamp shadows are filtered where they are still noisy - penumbras, spots lit by several lamps, "

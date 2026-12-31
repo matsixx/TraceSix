@@ -6,6 +6,7 @@
 // but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
 
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -35,12 +36,12 @@ namespace TraceSix.Source
         private float _rtScopeFind;
         private bool _said;
         private Camera _cam;
-        private CommandBuffer _cbLight, _cbView, _cbEye;
+        private CommandBuffer _cbLook, _cbLight, _cbView, _cbEye;
         private Material _mat;
         private bool _lightOn, _stereo, _saidVr;
         private int _view;   // 0 none, else the debug pass shown
         private float _since = -1f;
-        private const CameraEvent LightEvt = CameraEvent.AfterLighting;
+        private const CameraEvent LookEvt = CameraEvent.BeforeLighting, LightEvt = CameraEvent.AfterLighting;
         private const CameraEvent ViewEvt = CameraEvent.BeforeImageEffectsOpaque;   // see GiDebugView for why this event
         private const int PassApply = 3, PassLightOnly = 4, PassGrids = 5;
         // Smoothing (TraceSixProbes.shader): the light on its own, a quarter-size copy, the filter, the picture.
@@ -76,8 +77,9 @@ namespace TraceSix.Source
         // eye can't see (GAPMASK -> GIQUARTER), the rest of its chain only for those pixels.
         private bool _share, _saidShare;
         private bool _timed;   // _cbLight built with GiGpuTimer's pass markers
+        private bool _raysWait;   // ... and the smoothing before the lighting (BuildLight)
         private static readonly int IdLensMask = Shader.PropertyToID("_GiLensMask");
-        private const string LightTimed = "TraceSix Light", SteadyTimed = "TraceSix Light Steady";   // (GiGpuTimer: the buffers' names)
+        private const string LookTimed = "TraceSix Light Lookup", LightTimed = "TraceSix Light", SteadyTimed = "TraceSix Light Steady";   // (GiGpuTimer: the buffers' names)
         private int _passGapMask = -1, _passSteadyShare = -1;
         private static readonly int IdShareLight = Shader.PropertyToID("_GiShareLight"), IdShareDepth = Shader.PropertyToID("_GiShareDepth"),
             IdShareW2V = Shader.PropertyToID("_GiShareW2V"), IdShareUV = Shader.PropertyToID("_GiShareUV"),
@@ -96,17 +98,53 @@ namespace TraceSix.Source
         private void OnDestroy()
         {
             Detach();
+            _cbLook?.Release();
             _cbLight?.Release();
             _cbView?.Release();
             _cbEye?.Release();
             _cbSteady?.Release();
-            _cbLight = _cbView = _cbEye = _cbSteady = null;
+            _cbLook = _cbLight = _cbView = _cbEye = _cbSteady = null;
             DropSteady();
             foreach (RenderTexture rt in new[] { _flashA, _flashB, _flashSum })
                 if (rt != null) { rt.Release(); Destroy(rt); }
             _flashA = _flashB = _flashSum = null;
+            foreach (RenderTexture rt in _kept.Values)
+                if (rt != null) { rt.Release(); Destroy(rt); }
+            _kept.Clear();
             if (_mat != null) Destroy(_mat);
             _mat = null;
+        }
+
+        // (the eye's values first: the same event's buffers run in the order added)
+        private void AddLookup()
+        {
+            GiSlots.AddCommandBuffer(_cam, LookEvt, _cbEye);
+            GiSlots.AddCommandBuffer(_cam, LookEvt, _cbLook);
+        }
+
+        // GiRtCamera has just added its rays at the same event: the lookup after them, to run while they are traced
+        internal void LookupAfterRays()
+        {
+            if (!_lightOn) return;
+            GiSlots.RemoveCommandBuffer(_cam, LookEvt, _cbEye);
+            GiSlots.RemoveCommandBuffer(_cam, LookEvt, _cbLook);
+            AddLookup();
+        }
+
+        // The lookup's targets: written before the lighting, read after it. (A command buffer's temporary ones are gone by then.)
+        private readonly Dictionary<int, RenderTexture> _kept = new Dictionary<int, RenderTexture>();
+
+        private RenderTexture Kept(CommandBuffer cb, int id, int w, int h, RenderTextureFormat format)
+        {
+            if (!_kept.TryGetValue(id, out RenderTexture rt) || rt == null || rt.width != w || rt.height != h)
+            {
+                if (rt != null) { rt.Release(); Destroy(rt); }
+                _kept[id] = rt = new RenderTexture(w, h, 0, format, RenderTextureReadWrite.Linear)
+                    { name = "TraceSix Light Quarter", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave };
+                rt.Create();
+            }
+            cb.SetGlobalTexture(id, rt);
+            return rt;
         }
 
         private static RenderTexture FlashTarget(string name, int w, int h)
@@ -120,7 +158,8 @@ namespace TraceSix.Source
 
         private void Detach()
         {
-            if (_lightOn && _cam != null && _cbEye != null) GiSlots.RemoveCommandBuffer(_cam, LightEvt, _cbEye);
+            if (_lightOn && _cam != null && _cbEye != null) GiSlots.RemoveCommandBuffer(_cam, LookEvt, _cbEye);
+            if (_lightOn && _cam != null && _cbLook != null) GiSlots.RemoveCommandBuffer(_cam, LookEvt, _cbLook);
             if (_lightOn && _cam != null && _cbLight != null) GiSlots.RemoveCommandBuffer(_cam, LightEvt, _cbLight);
             if (_lightOn && _cam != null && _cbSteady != null) GiSlots.RemoveCommandBuffer(_cam, LightEvt, _cbSteady);
             if (_view != 0 && _cam != null && _cbView != null) GiSlots.RemoveCommandBuffer(_cam, ViewEvt, _cbView);
@@ -175,6 +214,7 @@ namespace TraceSix.Source
                 _flashA = FlashTarget("_GiFlashA", FlashRays, GiLamps.MaxFlash);
                 _flashB = FlashTarget("_GiFlashB", FlashRays, GiLamps.MaxFlash);
                 _flashSum = FlashTarget("_GiFlashSum", GiLamps.MaxFlash, 2);
+                _cbLook?.Clear();
                 _cbLight?.Clear();
                 _flash = false;                 // the pass list names the targets: made anew below
             }
@@ -219,14 +259,20 @@ namespace TraceSix.Source
                 else if (!steady || !fast || !borrowAll) Plugin.MyLog.LogWarning("[TraceSix] Share Light Between Eyes needs Steady Indirect Light (and Edge Pixels Own Lookup off) - each eye is lit on its own.");
                 else Plugin.LogDetail("[TraceSix] Share Light Between Eyes: the right eye takes the left eye's light where it sees the same surface, and looks it up itself only where it can't.");
             }
+            bool raysWait = !Scope && GiRtCamera.LampsWaited;
             if (_cbLight == null || smooth != _smooth || fast != _fast || flash != _flash || borrowAll != _borrowAll || twice != _twice || w != _w || h != _h || rtMode != _rt
-                || noBlur != _noBlur || steady != _steady || share != _share
+                || noBlur != _noBlur || steady != _steady || share != _share || raysWait != _raysWait
                 || stereo != _stereo || GiGpuTimer.On != _timed)
             {
-                if (_cbLight == null) _cbLight = new CommandBuffer { name = "TraceSix Light" };
+                if (_cbLight == null)
+                {
+                    _cbLook = new CommandBuffer { name = LookTimed };
+                    _cbLight = new CommandBuffer { name = LightTimed };
+                }
                 // (VR: the moving lights' passes go in _cbEye, the first eye's only)
                 _noBlur = noBlur;   // (read by BuildLight)
-                BuildLight(smooth, fast, flash && !stereo, borrowAll, twice, w, h, qw, qh, rtMode, steady, share);
+                BuildLight(smooth, fast, flash && !stereo, borrowAll, twice, w, h, qw, qh, rtMode, steady, share, raysWait);
+                _raysWait = raysWait;
                 _timed = GiGpuTimer.On;
                 _share = share;
                 _steady = steady;
@@ -244,7 +290,8 @@ namespace TraceSix.Source
             if (_cbSteady == null) _cbSteady = new CommandBuffer { name = "TraceSix Light Steady" };
             if (!_lightOn)
             {
-                GiSlots.AddCommandBuffer(_cam, LightEvt, _cbEye);   // (first: the same event's buffers run in the order added)
+                AddLookup();
+                GiPasses.Get<GiRtCamera>(_cam)?.WaitLast();
                 GiSlots.AddCommandBuffer(_cam, LightEvt, _cbLight);
                 GiSlots.AddCommandBuffer(_cam, LightEvt, _cbSteady);
                 _lightOn = true;
@@ -386,107 +433,114 @@ namespace TraceSix.Source
         // steady: the picture is drawn from the history (_cbSteady), not here.
         // share ("Share Light Between Eyes", the right eye): first which blocks have a pixel the left eye can't see; the
         // quarter-size lookup only for those.
-        private void BuildLight(bool smooth, bool fast, bool flash, bool borrowAll, int twice, int w, int h, int qw, int qh, int rt, bool steady, bool share)
+        // The lookup (_cbLook) runs before the game lights the frame: however small the picture, its slowest pixels take 0.2 ms,
+        // which the lighting now goes on beside - or the ray-traced shadows' rays (raysWait: GiRtCamera), the smoothing with it.
+        private void BuildLight(bool smooth, bool fast, bool flash, bool borrowAll, int twice, int w, int h, int qw, int qh, int rt, bool steady, bool share, bool raysWait)
         {
             const RenderTextureFormat F = RenderTextureFormat.ARGBHalf;
-            _cbLight.Clear();
+            CommandBuffer look = _cbLook, cb = _cbLight;
+            look.Clear();
+            cb.Clear();
             if (rt == 2) return;
             if (flash)
             {
-                GiGpuTimer.Pass(_cbLight, LightTimed, "moving lights' points");
-                _cbLight.SetRenderTarget(GiMrt.Of(_flashA, _flashB), _flashA);
-                _cbLight.DrawProcedural(Matrix4x4.identity, _mat, _passFlashPts, MeshTopology.Triangles, 3);
-                _cbLight.SetRenderTarget(_flashSum);
-                _cbLight.DrawProcedural(Matrix4x4.identity, _mat, _passFlashSum, MeshTopology.Triangles, 3);
+                GiGpuTimer.Pass(look, LookTimed, "moving lights' points");
+                look.SetRenderTarget(GiMrt.Of(_flashA, _flashB), _flashA);
+                look.DrawProcedural(Matrix4x4.identity, _mat, _passFlashPts, MeshTopology.Triangles, 3);
+                look.SetRenderTarget(_flashSum);
+                look.DrawProcedural(Matrix4x4.identity, _mat, _passFlashSum, MeshTopology.Triangles, 3);
             }
             if (smooth)
             {
-                _cbLight.GetTemporaryRT(IdQ0, qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
-                _cbLight.GetTemporaryRT(IdQ1, qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
-                _cbLight.GetTemporaryRT(IdGuide, qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
+                RenderTexture q0 = Kept(look, IdQ0, qw, qh, F), q1 = Kept(look, IdQ1, qw, qh, F), guide = Kept(look, IdGuide, qw, qh, F);
                 if (fast)
                 {
-                    var targets = new RenderTargetIdentifier[] { IdQ0, IdGuide, IdXp, IdXn, IdYp, IdYn, IdZp, IdZn };
-                    foreach (int id in new[] { IdXp, IdXn, IdYp, IdYn, IdZp, IdZn })
-                        _cbLight.GetTemporaryRT(id, qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
+                    var targets = new RenderTargetIdentifier[]
+                    {
+                        q0, guide, Kept(look, IdXp, qw, qh, F), Kept(look, IdXn, qw, qh, F), Kept(look, IdYp, qw, qh, F),
+                        Kept(look, IdYn, qw, qh, F), Kept(look, IdZp, qw, qh, F), Kept(look, IdZn, qw, qh, F)
+                    };
                     if (share)
                     {
-                        _cbLight.GetTemporaryRT(IdShareGap, qw, qh, 0, FilterMode.Point, RenderTextureFormat.RHalf, RenderTextureReadWrite.Linear);
-                        GiGpuTimer.Pass(_cbLight, LightTimed, "share: where the left eye can't see");
-                        _cbLight.SetRenderTarget(IdShareGap);
-                        _cbLight.DrawProcedural(Matrix4x4.identity, _mat, _passGapMask, MeshTopology.Triangles, 3);
+                        RenderTexture gap = Kept(look, IdShareGap, qw, qh, RenderTextureFormat.RHalf);
+                        GiGpuTimer.Pass(look, LookTimed, "share: where the left eye can't see");
+                        look.SetRenderTarget(gap);
+                        look.DrawProcedural(Matrix4x4.identity, _mat, _passGapMask, MeshTopology.Triangles, 3);
                     }
-                    _cbLight.SetGlobalFloat(IdShareOn, share ? 1f : 0f);   // (every list sets it: a global outlives the buffer)
-                    GiGpuTimer.Pass(_cbLight, LightTimed, "quarter-size lookup");
-                    _cbLight.SetRenderTarget(targets, IdQ0);
-                    _cbLight.DrawProcedural(Matrix4x4.identity, _mat, _passQuarter, MeshTopology.Triangles, 3);
+                    look.SetGlobalFloat(IdShareOn, share ? 1f : 0f);   // (every list sets it: a global outlives the buffer)
+                    GiGpuTimer.Pass(look, LookTimed, "quarter-size lookup");
+                    look.SetRenderTarget(targets, q0);
+                    look.DrawProcedural(Matrix4x4.identity, _mat, _passQuarter, MeshTopology.Triangles, 3);
                     if (twice == 1)
                     {
                         var spare = new RenderTargetIdentifier[8];
                         for (int i = 0; i < 8; i++)
                         {
-                            _cbLight.GetTemporaryRT(IdSpare[i], qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
+                            look.GetTemporaryRT(IdSpare[i], qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
                             spare[i] = IdSpare[i];
                         }
-                        _cbLight.SetRenderTarget(spare, IdSpare[0]);
-                        _cbLight.DrawProcedural(Matrix4x4.identity, _mat, _passQuarter, MeshTopology.Triangles, 3);
+                        look.SetRenderTarget(spare, IdSpare[0]);
+                        look.DrawProcedural(Matrix4x4.identity, _mat, _passQuarter, MeshTopology.Triangles, 3);
                     }
                 }
                 else
                 {
-                    _cbLight.GetTemporaryRT(IdRaw, w, h, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
-                    GiGpuTimer.Pass(_cbLight, LightTimed, "lookup for every pixel, then down");
-                    _cbLight.SetRenderTarget(IdRaw);
-                    _cbLight.DrawProcedural(Matrix4x4.identity, _mat, PassGi, MeshTopology.Triangles, 3);
-                    _cbLight.SetRenderTarget(GiMrt.Of(IdQ0, IdGuide), IdQ0);
-                    _cbLight.DrawProcedural(Matrix4x4.identity, _mat, PassDown, MeshTopology.Triangles, 3);
+                    RenderTexture each = Kept(look, IdRaw, w, h, F);
+                    GiGpuTimer.Pass(look, LookTimed, "lookup for every pixel, then down");
+                    look.SetRenderTarget(each);
+                    look.DrawProcedural(Matrix4x4.identity, _mat, PassGi, MeshTopology.Triangles, 3);
+                    look.SetRenderTarget(GiMrt.Of(q0, guide), q0);
+                    look.DrawProcedural(Matrix4x4.identity, _mat, PassDown, MeshTopology.Triangles, 3);
                     if (twice == 1)
                     {
-                        _cbLight.GetTemporaryRT(IdSpare[0], w, h, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
-                        _cbLight.SetRenderTarget(IdSpare[0]);
-                        _cbLight.DrawProcedural(Matrix4x4.identity, _mat, PassGi, MeshTopology.Triangles, 3);
+                        look.GetTemporaryRT(IdSpare[0], w, h, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
+                        look.SetRenderTarget(IdSpare[0]);
+                        look.DrawProcedural(Matrix4x4.identity, _mat, PassGi, MeshTopology.Triangles, 3);
                     }
                 }
-                GiGpuTimer.Pass(_cbLight, LightTimed, "smoothing (4 passes)");
+                CommandBuffer bl = raysWait ? look : cb;   // (its time hides in the wait for the rays; else after the lighting, the lookup long done)
+                GiGpuTimer.Pass(bl, raysWait ? LookTimed : LightTimed, "smoothing (4 passes)");
                 for (int i = 0; i < (_noBlur ? 0 : 2); i++)
                 {
-                    _cbLight.SetGlobalTexture(IdSrc, IdQ0);
-                    _cbLight.SetGlobalVector(IdDir, new Vector4(1f, 0f, 0f, 0f));
-                    _cbLight.SetRenderTarget(IdQ1);
-                    _cbLight.DrawProcedural(Matrix4x4.identity, _mat, PassBlur, MeshTopology.Triangles, 3);
-                    _cbLight.SetGlobalTexture(IdSrc, IdQ1);
-                    _cbLight.SetGlobalVector(IdDir, new Vector4(0f, 1f, 0f, 0f));
-                    _cbLight.SetRenderTarget(IdQ0);
-                    _cbLight.DrawProcedural(Matrix4x4.identity, _mat, PassBlur, MeshTopology.Triangles, 3);
+                    bl.SetGlobalTexture(IdSrc, q0);
+                    bl.SetGlobalVector(IdDir, new Vector4(1f, 0f, 0f, 0f));
+                    bl.SetRenderTarget(q1);
+                    bl.DrawProcedural(Matrix4x4.identity, _mat, PassBlur, MeshTopology.Triangles, 3);
+                    bl.SetGlobalTexture(IdSrc, q1);
+                    bl.SetGlobalVector(IdDir, new Vector4(0f, 1f, 0f, 0f));
+                    bl.SetRenderTarget(q0);
+                    bl.DrawProcedural(Matrix4x4.identity, _mat, PassBlur, MeshTopology.Triangles, 3);
                 }
                 if (twice == 2 && !_noBlur)
                 {
                     // the same four passes again, across and down twice over, between two spare buffers
-                    _cbLight.GetTemporaryRT(IdSpare[0], qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
-                    _cbLight.GetTemporaryRT(IdSpare[1], qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
+                    bl.GetTemporaryRT(IdSpare[0], qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
+                    bl.GetTemporaryRT(IdSpare[1], qw, qh, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
                     for (int i = 0; i < 4; i++)
                     {
-                        _cbLight.SetGlobalTexture(IdSrc, i == 0 ? IdQ0 : IdSpare[(i + 1) & 1]);
-                        _cbLight.SetGlobalVector(IdDir, (i & 1) == 0 ? new Vector4(1f, 0f, 0f, 0f) : new Vector4(0f, 1f, 0f, 0f));
-                        _cbLight.SetRenderTarget(IdSpare[i & 1]);
-                        _cbLight.DrawProcedural(Matrix4x4.identity, _mat, PassBlur, MeshTopology.Triangles, 3);
+                        bl.SetGlobalTexture(IdSrc, i == 0 ? new RenderTargetIdentifier(q0) : IdSpare[(i + 1) & 1]);
+                        bl.SetGlobalVector(IdDir, (i & 1) == 0 ? new Vector4(1f, 0f, 0f, 0f) : new Vector4(0f, 1f, 0f, 0f));
+                        bl.SetRenderTarget(IdSpare[i & 1]);
+                        bl.DrawProcedural(Matrix4x4.identity, _mat, PassBlur, MeshTopology.Triangles, 3);
                     }
                 }
-                _cbLight.SetGlobalTexture(IdSrc, IdQ0);
+                bl.SetGlobalTexture(IdSrc, q0);
             }
             int last = !smooth ? PassApply : borrowAll ? _passApplyEdge : PassApplySmooth;
             if (twice == 3)
             {
-                _cbLight.GetTemporaryRT(IdSpare[0], w, h, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
-                _cbLight.SetRenderTarget(IdSpare[0]);
-                _cbLight.DrawProcedural(Matrix4x4.identity, _mat, last, MeshTopology.Triangles, 3);
+                cb.GetTemporaryRT(IdSpare[0], w, h, 0, FilterMode.Point, F, RenderTextureReadWrite.Linear);
+                cb.SetRenderTarget(IdSpare[0]);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, last, MeshTopology.Triangles, 3);
             }
-            GiGpuTimer.PassEnd(_cbLight);
+            GiGpuTimer.PassEnd(look);
+            look.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);   // (the camera's own target again for the game's lighting)
+            GiGpuTimer.PassEnd(cb);
             if (rt != 0 || steady) return;
-            GiGpuTimer.Pass(_cbLight, LightTimed, "the picture (no Steady)");
-            _cbLight.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            _cbLight.DrawProcedural(Matrix4x4.identity, _mat, last, MeshTopology.Triangles, 3);
-            GiGpuTimer.PassEnd(_cbLight);
+            GiGpuTimer.Pass(cb, LightTimed, "the picture (no Steady)");
+            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, last, MeshTopology.Triangles, 3);
+            GiGpuTimer.PassEnd(cb);
         }
 
         // "Steady Indirect Light", this eye: the smoothed light blended with its history (reprojected by the view the

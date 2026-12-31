@@ -23,7 +23,9 @@ namespace TraceSix.Source
     // far longer to settle anyway.
     internal static class GiLamps
     {
-        public const int Max = 64;                 // the shader's arrays (LAMPS)
+        public const int Max = 64;                 // the lamps the traced lamp shadows know: the D3D12 side's list (kMaxLamps)
+        private const int Slots = 128;             // the shader's arrays (LAMPS): those, then more that are bounced only
+        private const int GroupOf = 8;             // (LAMPGROUP)
         // Lights re-read per frame. At 64 the lamp tick took 0.09 ms of main-thread time a frame; a lamp that is switched changes the light volumes
         // over many seconds anyway, so a few seconds until it is noticed costs nothing.
         private const int ReadPerFrame = 16;
@@ -33,6 +35,8 @@ namespace TraceSix.Source
         {
             public Light light;
             public CullingLightObject fader;       // the game's CullingLightObject on it, if any
+            public float fadeFrom, fadeTo;         // the camera distances it fades the lamp between (0 = it doesn't)
+            public float share;                    // of its light, while on the list in use (ListFade)
             public bool spot, on, enabled, moves, gone, read;
             public bool rtLit;                     // a moving light: lit as PickMoving last saw it ("Instant Light Switches")
             public bool ir;                        // an infrared light (the game's IkLight): there only through night vision
@@ -44,6 +48,8 @@ namespace TraceSix.Source
             public Color col;                      // colour x intensity, as the game's light pass takes it
             public Vector3 up;                     // a spot's, for its cookie
             public Texture2D cookie;               // a spot's (the game's light pass shapes its beam by the alpha)
+            public GiLampMasks.Mask mask;          // a point light's cube cookie, null = none
+            public Quaternion turn;                // ..., which way the cube is turned
             public bool fill;                      // by its name the artists' stand-in for bounced light (IsFill)
             public Lamp[] mates;                   // a fill light's: the other lights of its lamp (same parent), the real ones
             public bool own;                       // a lone fill that is a glowing surface's own light (GiEmission): lit and bounced like a lamp
@@ -101,7 +107,7 @@ namespace TraceSix.Source
         private static Texture2DArray _cookies;
         private static readonly Dictionary<int, int> _cookieSlice = new Dictionary<int, int>();
         private static bool _cookiesFull, _cookiesFailed;
-        private static readonly Vector4[] _up = new Vector4[Max];
+        private static readonly Vector4[] _up = new Vector4[Slots];
         private static readonly int IdUp = Shader.PropertyToID("_GiLampUp"), IdCookies = Shader.PropertyToID("_GiLampCookies");
 
         // The slice a cookie is in, -1 = none (no room left, or the copy failed: the lamp is taken as a plain cone).
@@ -136,14 +142,16 @@ namespace TraceSix.Source
         }
 
         private static readonly List<Lamp> _all = new List<Lamp>();
-        private static readonly Vector4[] _pos = new Vector4[Max];   // xyz = where, w = 1 / range^2
-        private static readonly Vector4[] _col = new Vector4[Max];
-        private static readonly Vector4[] _dir = new Vector4[Max];   // spot: axis, cos of half its angle; point: w = -2
-        // The still lamps take the first MaxStill slots; the last MaxFlash are kept for the moving lights the ray tracing
-        // lights with (CopyLamps) - left out of _GiLampCount, so the light volumes never take them in.
-        private const int MaxStill = Max - MaxFlash;
-        private static readonly Lamp[] _best = new Lamp[Max];
-        private static readonly float[] _bestKey = new float[Max];
+        private static readonly Vector4[] _pos = new Vector4[Slots];   // xyz = where, w = 1 / range^2
+        private static readonly Vector4[] _col = new Vector4[Slots];
+        private static readonly Vector4[] _dir = new Vector4[Slots];   // spot: axis, cos of half its angle; point: w = -2
+        // The still lamps that count most (Weight) take the first MaxStill slots; the next MaxFlash are kept for the moving
+        // lights the ray tracing lights with (CopyLamps) - left out of _GiLampCount, so the light volumes never take them in.
+        // The still lamps after the first MaxStill come behind those (_GiLampMore).
+        private const int MaxStill = Max - MaxFlash, MaxBest = Slots - MaxFlash;
+        private static readonly Lamp[] _best = new Lamp[MaxBest];
+        private static readonly float[] _bestKey = new float[MaxBest];
+        private static int _more;                  // of _best, past the first _count
         private static int _cursor, _count, _logged, _loggedCount = -1;
 
         // GiRt (Ray-Traced Lamp Shadows): the lamps in use as the shader has them, 16 floats each (_GiLampPos,
@@ -274,6 +282,32 @@ namespace TraceSix.Source
             _switch[slot] = new Vector4(at.x, at.y, at.z, range * 1.25f + 1f);
             _switchUntil[slot] = Time.unscaledTime + keep;
         }
+        // A flashlight that switches counts when it is your own, or it or what it shines on can be seen from here: not a bot's on
+        // another floor or behind a wall (bots switch theirs often, and their range takes in the whole place).
+        private static int _solid = -1, _sightLogged;
+        private static bool InSight(Light l, Vector3 cp, float distSq)
+        {
+            if (distSq < 4f) return true;
+            if (_solid == -1)
+            {
+                _solid = 0;
+                foreach (string name in new[] { "HighPolyCollider", "Terrain" })
+                {
+                    int layer = LayerMask.NameToLayer(name);
+                    if (layer >= 0) _solid |= 1 << layer;
+                }
+            }
+            Vector3 p = l.transform.position, f = l.transform.forward;
+            Vector3 lit = Physics.Raycast(p, f, out RaycastHit hit, l.range, _solid, QueryTriggerInteraction.Ignore) ? hit.point + hit.normal * 0.1f : p + f * l.range;
+            bool seen = !Physics.Linecast(cp, p, _solid, QueryTriggerInteraction.Ignore) || !Physics.Linecast(cp, lit, _solid, QueryTriggerInteraction.Ignore);
+            if (_sightLogged < 20 && GiConfig.DebugLog.Value)
+            {
+                _sightLogged++;
+                Plugin.LogDetail("[TraceSix] A flashlight went " + (l.isActiveAndEnabled ? "on" : "off") + ": '" + l.name + "' " + Mathf.Sqrt(distSq).ToString("F0")
+                    + " m away, " + (seen ? "in sight." : "out of sight: the light here is not started over."));
+            }
+            return seen;
+        }
         internal static Vector4[] SwitchesNow(bool on)
         {
             float now = Time.unscaledTime;
@@ -330,7 +364,7 @@ namespace TraceSix.Source
                 {
                     k.rtLit = litNow;
                     float reach = l.range * 1.25f + 1f;
-                    if (key < reach * reach) NoteSwitch(l.transform.position, l.range, SwitchOff);
+                    if (key < reach * reach && InSight(l, cp, key)) NoteSwitch(l.transform.position, l.range, SwitchOff);
                 }
                 if (!litNow) continue;
                 if (key > FlashReach * FlashReach || (n == MaxFlash && key >= _rtMoveKey[MaxFlash - 1])) continue;
@@ -392,7 +426,7 @@ namespace TraceSix.Source
         private static readonly int IdOwnLamp = Shader.PropertyToID("_GiRtOwnLamp");
         private static readonly int IdCol = Shader.PropertyToID("_GiLampCol");
         private static readonly int IdDir = Shader.PropertyToID("_GiLampDir");
-        private static readonly int IdCount = Shader.PropertyToID("_GiLampCount");
+        private static readonly int IdCount = Shader.PropertyToID("_GiLampCount"), IdMore = Shader.PropertyToID("_GiLampMore"), IdGroup = Shader.PropertyToID("_GiLampGroup");
         private static readonly int IdFlashPos = Shader.PropertyToID("_GiFlashPos"), IdFlashCol = Shader.PropertyToID("_GiFlashCol"),
             IdFlashDir = Shader.PropertyToID("_GiFlashDir"), IdFlashUp = Shader.PropertyToID("_GiFlashUp"), IdFlashCount = Shader.PropertyToID("_GiFlashCount");
         private static readonly int[] IdFlashCookie = { Shader.PropertyToID("_GiFlashCookie0"), Shader.PropertyToID("_GiFlashCookie1"),
@@ -410,13 +444,15 @@ namespace TraceSix.Source
             System.Array.Clear(_switchUntil, 0, _switchUntil.Length);
             _collected = false;
             _cookieSlice.Clear();                            // the next map's cookies are other textures
+            GiLampMasks.Reset();
             _cookiesFull = false;
-            _cursor = _count = _logged = _flashCount = _rtMoveShown = _rtMoveLogged = _wokeLogged = _flickLogged = 0;
+            _cursor = _count = _more = _logged = _flashCount = _rtMoveShown = _rtMoveLogged = _wokeLogged = _flickLogged = _sightLogged = 0;
             _hot.Clear();
             _flick.Clear();
             _loggedCount = _flashLogged = -1;
             _pickAt = _logAt = 0f;
             Shader.SetGlobalFloat(IdCount, 0f);
+            Shader.SetGlobalFloat(IdMore, 0f);
             Shader.SetGlobalFloat(IdFlashCount, 0f);
         }
 
@@ -505,7 +541,7 @@ namespace TraceSix.Source
                 + on + " are lit (whatever the distance); the game shows " + shown + " of all lights right now (" + cookie + " with a cookie, " + shadows + " casting shadows)."
                 + (on > 0 ? " Of the lit ones - range: median " + ranges[on / 2].ToString("F1") + " m, largest " + ranges[on - 1].ToString("F1")
                     + " m; intensity: median " + powers[on / 2].ToString("F2") + ", largest " + powers[on - 1].ToString("F2") + "." : "")
-                + " Of the lit ones " + spotCookies + " are spots shaped by a cookie (read), " + cubes + " point lights with a cube cookie (NOT read: taken as lighting every way alike) and "
+                + " Of the lit ones " + spotCookies + " are spots shaped by a cookie (read), " + cubes + " point lights shaped by a cube cookie (read) and "
                 + fillsOn + " the game's own fill lights by name (...GI; " + fills + " in the map): " + (GiConfig.Fills.Value ? "bounced like any lamp (the setting)."
                     : standIns + " of them bounced, being all that is lit of their lamp (its real light switched off by the game), the rest not.")
                 + " The game works in " + QualitySettings.activeColorSpace + " colour space.");
@@ -527,7 +563,11 @@ namespace TraceSix.Source
             if (k.read && !k.moves && (p - k.pos).sqrMagnitude > MovedSq) Moves(k);   // a weapon light, a vehicle: for good
             bool first = !k.read;
             k.read = true;
-            if (first) k.name = l.name;
+            if (first)
+            {
+                k.name = l.name;
+                if (k.fader != null && l.GetComponent<CullingLightObjectInverse>() == null) { k.fadeFrom = k.fader._fadeStartDistance; k.fadeTo = k.fader._fadeEndDistance; }
+            }
             k.pos = p;
             k.range = l.range;
             // Switched on = its Light component is enabled (disabled by a culling list is not switched off).
@@ -549,6 +589,10 @@ namespace TraceSix.Source
             if (!k.spot)
             {
                 if (first && l.shadows == LightShadows.None && GiBuriedLamps.Shift(k.pos, out k.shift)) _buried++;
+                Texture cube = l.cookie;
+                if (GiLightPass.IsDark(cube)) return;   // (the mod's own, on a fill light: the lamp's stays known)
+                k.mask = GiLampMasks.Of(cube);
+                if (k.mask != null) k.turn = l.transform.rotation;
                 return;
             }
             k.fwd = l.transform.forward;
@@ -748,7 +792,7 @@ namespace TraceSix.Source
                 if (l == null || !_byLight.TryGetValue(l.GetInstanceID(), out Lamp k) || k.gone || k.moves || k.ir) continue;
                 k.saidOff = !on;
                 _pickAt = 0f;                                    // the lamps in use picked again this frame
-                NoteSwitch(k.pos, k.range, on ? SwitchOn : SwitchOff);   // ("Instant Light Switches")
+                if (on != k.on) NoteSwitch(k.pos, k.range, on ? SwitchOn : SwitchOff);   // ("Instant Light Switches"; one that was not lit changes nothing)
                 if (on)
                 {
                     k.hotUntil = Time.unscaledTime + 5f;
@@ -884,7 +928,7 @@ namespace TraceSix.Source
             near.Sort((x, y) => (x.light.transform.position - eye).sqrMagnitude.CompareTo((y.light.transform.position - eye).sqrMagnitude));
             var sb = new System.Text.StringBuilder();
             sb.Append("[TraceSix] Lamps within 15 m of the camera at ").Append(eye.ToString("F1")).Append(", looking ").Append(cam.transform.forward.ToString("F2"))
-              .Append(": ").Append(near.Count).Append(" (").Append(_count).Append(" lamps are in use for the indirect light right now).");
+              .Append(": ").Append(near.Count).Append(" (").Append(_count + _more).Append(" lamps are in use for the indirect light right now).");
             for (int i = 0; i < near.Count && i < 14; i++)
             {
                 Lamp k = near[i];
@@ -893,7 +937,7 @@ namespace TraceSix.Source
                 string path = l.name;
                 Transform t = l.transform.parent;
                 for (int up = 0; up < 3 && t != null; up++, t = t.parent) path = t.name + "/" + path;
-                bool used = System.Array.IndexOf(_best, k, 0, _count) >= 0;
+                bool used = System.Array.IndexOf(_best, k, 0, _count + _more) >= 0;
                 string moving = System.Array.IndexOf(_flash, k, 0, _flashCount) >= 0 ? "IN USE as a moving light (its first bounce, every frame)"
                     : !k.spot ? "left out (it moves, and only moving spots are followed)"
                     : k.ir && l.intensity <= 0.01f ? "left out (infrared: there only through night vision)"
@@ -918,10 +962,71 @@ namespace TraceSix.Source
                       : k.fill && (!GiConfig.Fills.Value || GiLightPass.RaysOwnLamps) ? (used ? "IN USE" : "lit, not among those in use") + " - a fill light, " + (k.own ? "bounced as a glowing surface's own light" : "bounced as its lamp's light (all that is lit of it, or its lit lights reach less far)")
                       : used ? "IN USE" : "lit, not among those in use")
                   .Append(k.spot ? (k.cookie != null && _cookieSlice.ContainsKey(k.cookie.GetInstanceID()) ? ", taken as a spot shaped by its cookie" : k.cookie != null ? ", taken as a spot; its cookie is read once the lamp is in use" : ", taken as a spot with the stock soft rim")
-                      : l.cookie != null ? ", taken as a point light, every direction alike (its cube cookie is NOT read)" : ", taken as a point light, every direction alike").Append('.');
+                      : k.mask == null ? ", taken as a point light, every direction alike" : !k.mask.ready ? ", its cube cookie is being read"
+                      : k.mask.tile != null ? ", taken as a spot of its cube cookie's beam" : ", taken as a point light, every direction alike, of the " + (k.mask.even * 100f).ToString("F1") + " % its cube cookie lets through").Append('.');
             }
             if (near.Count > 14) sb.Append("\n  ... ").Append(near.Count - 14).Append(" more");
             Plugin.MyLog.LogInfo(sb.ToString());
+        }
+
+        // A point light with a cube cookie: a spot of the cookie's beam, or as much light every way as the cookie lets through.
+        private static void Masked(int i, Lamp k)
+        {
+            GiLampMasks.Mask m = k.mask;
+            int slice = m.tile != null ? CookieSlice(m.tile) : -1;
+            float share = slice < 0 ? m.even : m.gain;
+            _col[i] = new Vector4(k.col.r * share, k.col.g * share, k.col.b * share, 0f);
+            if (slice < 0) return;
+            Vector3 axis = k.turn * m.axis, up = k.turn * m.up;
+            _dir[i] = new Vector4(axis.x, axis.y, axis.z, m.cosHalf);
+            _up[i] = new Vector4(up.x, up.y, up.z, slice + 1);
+        }
+
+        // How much a lamp counts for the picture from cp, where more are lit than there is room for: the light it sends out, by the
+        // size of its reach as seen from there, as far as the game still shows it at that distance (never quite nothing: a map
+        // with few lamps has room for all). Height counts FloorApart times: what stands on another floor is mostly behind one.
+        private const float FloorApart = 2f, ListFade = 0.35f, Unseen = 0.02f;
+        private static float Weight(Lamp k, Vector3 cp)
+        {
+            Vector3 d = k.pos - cp;
+            float flat = d.x * d.x + d.z * d.z, up = d.y * d.y, reach = k.range * k.range;
+            float w = k.col.maxColorComponent * Mathf.Min(1f, reach / Mathf.Max(flat + up * FloorApart * FloorApart, 0.01f));
+            if (k.spot) w *= 0.5f * (1f - k.cosHalf);
+            else if (k.mask != null) w *= k.mask.even;
+            if (k.fadeTo <= 0f) return w;
+            float from = k.fadeFrom * k.fadeFrom, t = Mathf.Clamp01((flat + up - from) / Mathf.Max(k.fadeTo * k.fadeTo - from, 1f));
+            return w * Mathf.Max(Unseen, 1f - t * t * (3f - 2f * t));
+        }
+
+        // Lamps a to b of the list in use (its order by weight ends here) sorted so that each GroupOf of them stand close together:
+        // cut across their longest way until so few are left. The shader passes over a group whose light doesn't come near.
+        private static readonly float[] _along = new float[MaxBest];
+        private static readonly Vector4[] _group = new Vector4[Slots / GroupOf];
+        private static void Together(int a, int b)
+        {
+            if (b - a <= GroupOf) return;
+            Vector3 lo = _best[a].pos, hi = lo;
+            for (int i = a + 1; i < b; i++) { lo = Vector3.Min(lo, _best[i].pos); hi = Vector3.Max(hi, _best[i].pos); }
+            Vector3 size = hi - lo;
+            int axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2;
+            for (int i = a; i < b; i++) _along[i] = _best[i].pos[axis];
+            System.Array.Sort(_along, _best, a, b - a);
+            int cut = a + ((b - a) / 2 + GroupOf - 1) / GroupOf * GroupOf;
+            Together(a, cut);
+            Together(cut, b);
+        }
+
+        // The still lamps in slots from .. from + GroupOf - 1: their middle, and how far from it their light reaches, squared
+        private static Vector4 Reach(int from, int n)
+        {
+            int a = from < Max ? from : from - MaxFlash, b = Mathf.Min(a + GroupOf, from < Max ? Mathf.Min(n, MaxStill) : n);
+            if (a >= b) return Vector4.zero;
+            Vector3 lo = _best[a].pos + _best[a].shift, hi = lo;
+            for (int i = a + 1; i < b; i++) { Vector3 p = _best[i].pos + _best[i].shift; lo = Vector3.Min(lo, p); hi = Vector3.Max(hi, p); }
+            Vector3 mid = (lo + hi) * 0.5f;
+            float far = 0f;
+            for (int i = a; i < b; i++) far = Mathf.Max(far, (_best[i].pos + _best[i].shift - mid).magnitude + _best[i].range);
+            return new Vector4(mid.x, mid.y, mid.z, far * far);
         }
 
         // Every frame in a raid.
@@ -929,7 +1034,7 @@ namespace TraceSix.Source
         {
             if (!GiConfig.On || !GiConfig.Lamps.Value || _all.Count == 0)
             {
-                if (_count != 0) { _count = 0; Shader.SetGlobalFloat(IdCount, 0f); }
+                if (_count != 0) { _count = _more = 0; Shader.SetGlobalFloat(IdCount, 0f); Shader.SetGlobalFloat(IdMore, 0f); }
                 _pickAt = 0f;
                 return;
             }
@@ -956,41 +1061,59 @@ namespace TraceSix.Source
             _pickAt = Time.unscaledTime + 0.5f;
             _pickPos = cp;
 
-            // The Max lit, still ones whose reach comes nearest the camera.
+            // The MaxBest lit, still ones that count most from here (Weight).
             int n = 0, lit = 0, moving = 0;
+            float next = 0f;   // the first one left out
             for (int i = 0; i < _all.Count; i++)
             {
                 Lamp k = _all[i];
                 if (k.gone || !k.on) continue;
                 if (k.moves) { moving++; continue; }
+                if (k.mask != null && (!k.mask.ready || k.mask.Dark)) continue;
                 if (k.fill && (!GiConfig.Fills.Value || GiLightPass.RaysOwnLamps) && !StandsIn(k)) continue;   // the artists' stand-in for bounce: not bounced again (StandsIn)
                 lit++;
-                float key = (k.pos - cp).magnitude - k.range;
-                if (n == MaxStill && key >= _bestKey[MaxStill - 1]) continue;
-                int at = n < MaxStill ? n++ : MaxStill - 1;
-                while (at > 0 && _bestKey[at - 1] > key) { _bestKey[at] = _bestKey[at - 1]; _best[at] = _best[at - 1]; at--; }
+                float key = Weight(k, cp);
+                if (n == MaxBest)
+                {
+                    float last = _bestKey[MaxBest - 1];
+                    next = Mathf.Max(next, Mathf.Min(key, last));
+                    if (key <= last) continue;
+                }
+                int at = n < MaxBest ? n++ : MaxBest - 1;
+                while (at > 0 && _bestKey[at - 1] < key) { _bestKey[at] = _bestKey[at - 1]; _best[at] = _best[at - 1]; at--; }
                 _bestKey[at] = key;
                 _best[at] = k;
             }
-            for (int i = 0; i < Max; i++)
+            // the last ones on the list come and go by degrees
+            for (int j = 0; j < n; j++) _best[j].share = next <= 0f ? 1f : Mathf.Clamp01((_bestKey[j] / next - 1f) / ListFade);
+            Together(0, Mathf.Min(n, MaxStill));
+            Together(MaxStill, n);
+            for (int i = 0; i < Slots; i++)
             {
-                if (i >= n) { _pos[i] = _col[i] = _up[i] = Vector4.zero; _dir[i] = new Vector4(0f, 0f, 0f, -2f); continue; }
-                Lamp k = _best[i];
+                int j = i < MaxStill ? i : i < Max ? n : i - MaxFlash;
+                if (j >= n) { _pos[i] = _col[i] = _up[i] = Vector4.zero; _dir[i] = new Vector4(0f, 0f, 0f, -2f); continue; }
+                Lamp k = _best[j];
                 _pos[i] = new Vector4(k.pos.x + k.shift.x, k.pos.y + k.shift.y, k.pos.z + k.shift.z, 1f / (k.range * k.range));
                 _col[i] = new Vector4(k.col.r, k.col.g, k.col.b, k.spot ? k.start : 0f);
                 _dir[i] = k.spot ? new Vector4(k.fwd.x, k.fwd.y, k.fwd.z, k.cosHalf) : new Vector4(0f, 0f, 0f, -2f);
                 // a spot's cookie: its slice + 1, negative where the texture keeps it in red (no alpha channel)
                 int slice = k.spot ? CookieSlice(k.cookie) : -1;
                 _up[i] = slice < 0 ? Vector4.zero : new Vector4(k.up.x, k.up.y, k.up.z, InAlpha(k.cookie) ? slice + 1 : -(slice + 1));
+                if (k.mask != null) Masked(i, k);
+                _col[i].x *= k.share; _col[i].y *= k.share; _col[i].z *= k.share;
             }
-            _count = n;
+            for (int g = 0; g < _group.Length; g++) _group[g] = Reach(g * GroupOf, n);
+            _count = Mathf.Min(n, MaxStill);
+            _more = n - _count;
             GiUnity.SetGlobals(IdPos, _pos);
             GiUnity.SetGlobals(IdCol, _col);
             GiUnity.SetGlobals(IdDir, _dir);
             GiUnity.SetGlobals(IdUp, _up);
+            GiUnity.SetGlobals(IdGroup, _group);
             if (_cookies != null) Shader.SetGlobalTexture(IdCookies, _cookies);
-            Shader.SetGlobalFloat(IdCount, n);
-            ShowTraced(n, 0);   // (the moving ones' slots are empty until CopyLamps)
+            Shader.SetGlobalFloat(IdCount, _count);
+            Shader.SetGlobalFloat(IdMore, _more);
+            ShowTraced(_count, 0);   // (the moving ones' slots are empty until CopyLamps)
 
             // Whenever the number in use has changed (at most every 10 s, 40 lines a raid): how many lamps there
             // are where the player is NOW. (One line early in the raid says nothing about the room you are in later.)
@@ -999,9 +1122,15 @@ namespace TraceSix.Source
             _loggedCount = n;
             _logged++;
             int close = 0;
-            for (int i = 0; i < n; i++) if (_bestKey[i] < 30f) close++;
-            Plugin.LogDetail("[TraceSix] Lamps in use: " + n + " of the " + lit + " lit, still ones (room for " + Max + "); " + close
-                + " of them reach to within 30 m of the camera" + (n > 0 ? ", the farthest ends " + Mathf.Max(0f, _bestKey[n - 1]).ToString("F0") + " m away" : "")
+            float far = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                float ends = (_best[i].pos - cp).magnitude - _best[i].range;
+                if (ends < 30f) close++;
+                far = Mathf.Max(far, ends);
+            }
+            Plugin.LogDetail("[TraceSix] Lamps in use: " + n + " of the " + lit + " lit, still ones (room for " + MaxBest + "); " + close
+                + " of them reach to within 30 m of the camera" + (n > 0 ? ", the farthest ends " + far.ToString("F0") + " m away" : "")
                 + "; " + moving + " lit lights move (Moving Lights follows the nearest spots among them).");
         }
     }

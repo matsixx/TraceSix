@@ -43,9 +43,13 @@ namespace TraceSix.Source
         // maps); the lamps' shadow rays go on as they do at night, with the sun's part off.
         internal static bool NoSunMap;
         private static bool IsNoSunMap(string map) =>
-            map.StartsWith("factory", System.StringComparison.OrdinalIgnoreCase)
-            || GameValues.IsLab(map)
-            || string.Equals(map, "labyrinth", System.StringComparison.OrdinalIgnoreCase);
+            map.StartsWith("factory", System.StringComparison.OrdinalIgnoreCase) || IsNoSkyMap(map);
+
+        // The Lab and the Labyrinth lie in one interior volume each, which keeps the game's sky light out of the whole map. Behind
+        // their walls and ceilings there is nothing, not even other rooms: a sky (and a sun) would light them through every gap.
+        internal static bool NoSkyMap;
+        private static bool IsNoSkyMap(string map) =>
+            GameValues.IsLab(map) || string.Equals(map, "labyrinth", System.StringComparison.OrdinalIgnoreCase);
 
         private static Camera FindRaidCamera()
         {
@@ -227,6 +231,7 @@ namespace TraceSix.Source
             if (watch) Watch();
             _sw.Restart();
             GiLampGroups.Tick();
+            GiAreaFills.Tick();
             VoxelScene.Tick(_cam);
             GiLamps.Tick(_cam);
             GiProbes.Tick(_cam);
@@ -284,6 +289,7 @@ namespace TraceSix.Source
                         break;
                     }
                     NoSunMap = IsNoSunMap(map);
+                    NoSkyMap = IsNoSkyMap(map);
                     Plugin.MyLog.LogInfo("[TraceSix] Map '" + map + "'." + (NoSunMap ? " No ray-traced sun shadows on this map: the game's own stay." : ""));
                     _raidSky = sky.GetInstanceID();
                     _sky = sky;
@@ -294,9 +300,11 @@ namespace TraceSix.Source
                     VoxelScene.Reset();
                     GiProbes.Reset();
                     GiLamps.Reset();
-                    if (IsSimpleSky(sky))
+                    if (NoSkyMap)
+                        Plugin.MyLog.LogInfo("[TraceSix] No sky light and no sun on this map, as in the game: its lamps and glowing surfaces light it.");
+                    else if (IsSimpleSky(sky))
                         Plugin.MyLog.LogInfo("[TraceSix] This map has " + GameValues.SimpleSky + ": its ambient is taken as the sky light, as on the open maps.");
-                    GiProbes.FindSun(sky);
+                    if (!NoSkyMap) GiProbes.FindSun(sky);
                     if (GiConfig.Enabled.Value) yield return StartCoroutine(SetUpRaid());
                     else GiStartup.Begin(true);   // off: the raid start's frames only, the baseline for a hitch
                     break;
@@ -318,6 +326,7 @@ namespace TraceSix.Source
             _cam = null;
             Cam = null;
             NoSunMap = false;
+            NoSkyMap = false;
             _scopeCam = null;
 #if SPT50
             _scope = null;
@@ -329,6 +338,7 @@ namespace TraceSix.Source
             GiProbes.Reset();
             GiLamps.Reset();
             GiLampGroups.Reset();
+            GiAreaFills.Reset();
             GiEmission.Reset();
             GiHeld.Reset();
             GiGlass.Restore(true);
@@ -380,6 +390,7 @@ namespace TraceSix.Source
             sw.Restart();
             GiLamps.Collect();
             GiLampGroups.Collect();  // what is switched on and off by the group
+            GiAreaFills.Collect();
             GiEmission.Begin();      // the lights' places, for which glowing surfaces give light
             GiStartup.Step("the lamps", sw);
             yield return null;

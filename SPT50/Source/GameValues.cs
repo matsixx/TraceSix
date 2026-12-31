@@ -22,8 +22,6 @@ namespace TraceSix.Source
         // Renderers GiSunWorld goes through in a frame
         public const int SunSweepPerFrame = 250;
 
-        // "Maps Without Indirect Light"
-        public const string DarkMaps = "laboratory,laboratory_dark,laboratory_event,labyrinth";
         internal static bool IsLab(string map) => map.StartsWith("laboratory", StringComparison.OrdinalIgnoreCase);
         internal static bool IsRaidCamera(Camera camera) => camera.name.StartsWith("FPS Camera", StringComparison.Ordinal);   // ('FPS Camera RS')
 

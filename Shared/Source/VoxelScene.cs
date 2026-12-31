@@ -49,6 +49,7 @@ namespace TraceSix.Source
             public Bounds bounds;
             public float ext;        // largest side, metres
             public Material[] src;   // the game's material per submesh; null = not a solid surface
+            public Material[] vox;   // VoxMat's of them, without and with their glow (two a submesh; null = not asked for yet)
             public Material[] glass; // the glass per submesh (GiGlass.InScene): the ray tracing's only, see-through; null = none
             public bool near, far;   // drawn into the fine volume / into the coarser ones
             public bool fixture;     // part of a lamp's own fixture (_lampIds)
@@ -78,6 +79,8 @@ namespace TraceSix.Source
             public RenderTexture glow;           // the voxel's glow (TraceSixVoxelize EMISSION)
             public RenderTexture glass;          // the see-through glass's hue (TraceSixVoxelize GLASSVOX; made while GiGlass is Active)
             public RenderTexture occA, occB;     // which blocks of 4 / of 16 voxels hold anything (rays skip the rest)
+            public CommandBuffer resolve;        // ResolveLevel's draws, and the textures they were recorded for (null = to be recorded again)
+            public RenderTexture[] resolveInto;
             public Vector3 origin, nextOrigin;   // minimum corner
             public bool valid;
             public bool stale;                   // a mesh in it was switched on or off: to be built anew
@@ -88,9 +91,13 @@ namespace TraceSix.Source
         // doorway after it is opened. So door parts are drawn where they are when a volume is built, and a door
         // that has moved since the fine volume was built has it rebuilt once the door is at rest.
         //   "Door" here and in GiRt = everything of the game's that opens (EFT.Interactive.WorldInteractiveObject): doors, lockers
-        // and gun safes, car doors and trunks, container lids, gates.
+        // and gun safes, car doors and trunks, container lids, gates. And what the game moves by an animation of its own
+        // (AnimatorSync: the Lab's sliding doors, broken elevators), without what is small (a valve that never stops turning) and
+        // the big machines (a helicopter, a crane: hundreds of meshes).
         private static readonly List<Cand> _doors = new List<Cand>();
-        private static readonly HashSet<int> _doorIds = new HashSet<int>();
+        private static readonly HashSet<int> _doorIds = new HashSet<int>(), _movedIds = new HashSet<int>();
+        private const int MovedMost = 60;
+        private const float MovedLeast = 0.5f;
         // The meshes of the game's lamp fixtures (everything under an EFT.Interactive.LampController: the shade,
         // the panel, the pole - with the lights the game shines from it). Left out of the voxel world.
         //   Why. The game sets a fixture's light wherever it looks right and lets it shine through the fixture:
@@ -140,7 +147,9 @@ namespace TraceSix.Source
         }
         private static readonly AoCascade[] _aoc = { new AoCascade(), new AoCascade(), new AoCascade() };
         private static RenderTexture _aoNone;
-        private static CommandBuffer _aoCb;
+        // A cascade's resolve is the same few hundred draws every time: recorded once and played back (recording them is most
+        // of their cost on the CPU); null = to be recorded (its targets made anew)
+        private static readonly CommandBuffer[] _aoResolve = new CommandBuffer[AoCascades];
         private static int _passAoVox = -1, _passAoDown = -1, _passAoFromVol = -1;
         private static Vector3 _aoLastCam, _aoVel;
         private static float _aoLastTime;
@@ -210,6 +219,8 @@ namespace TraceSix.Source
         private static Vector4 _stamp;
         private static readonly int IdPx = Shader.PropertyToID("_GiVoxPx");
         private static readonly int IdSlice = Shader.PropertyToID("_GiSlice");
+        private static readonly int IdAccumRead = Shader.PropertyToID("_GiAccumRead"), IdHoleCount = Shader.PropertyToID("_GiHoleCount");
+        private const int ResolveBeside = 100;   // the most meshes drawn in the frame of a volume's resolve
         private static readonly int[] IdFaces = { Shader.PropertyToID("_GiVoxPos0"), Shader.PropertyToID("_GiVoxPos1"), Shader.PropertyToID("_GiVoxPos2"), Shader.PropertyToID("_GiVoxPos3") };
         private static readonly int IdNrm = Shader.PropertyToID("_GiVoxNrm");
         private static RenderTexture _nrm;       // every level's per-facing mean normals, the levels stacked along z (one texture: no choosing by level in the shader)
@@ -279,6 +290,7 @@ namespace TraceSix.Source
             _boxCount = 0;
             _doors.Clear();
             _doorIds.Clear();
+            _movedIds.Clear();
             _lampIds.Clear();
             _lampFixtures = 0;
             _replacedRoads.Clear();
@@ -383,6 +395,15 @@ namespace TraceSix.Source
                 doorCount++;
                 foreach (MeshRenderer r in comp.GetComponentsInChildren<MeshRenderer>(true)) _doorIds.Add(r.GetInstanceID());
             }
+            int movedCount = 0;
+            foreach (AnimatorSync comp in GiUnity.FindAll<AnimatorSync>())
+            {
+                if (comp == null || !comp.gameObject.scene.IsValid()) continue;
+                var parts = comp.GetComponentsInChildren<MeshRenderer>(true);
+                if (parts.Length == 0 || parts.Length > MovedMost) continue;
+                movedCount++;
+                foreach (MeshRenderer r in parts) _movedIds.Add(r.GetInstanceID());
+            }
             // Every mesh under one of the game's lamps.
             foreach (EFT.Interactive.LampController comp in GiUnity.FindAll<EFT.Interactive.LampController>())
             {
@@ -446,7 +467,7 @@ namespace TraceSix.Source
             GiCulling.DropZones();
             if (GiEventScreens.Moved > 0)
                 Plugin.LogDetail("[TraceSix] Event screens: " + GiEventScreens.Moved + " glowing pictures moved ahead of their monitors.");
-            Plugin.LogDetail("[TraceSix] Doors, lockers, trunks and containers: " + doorCount + " found; " + _doors.Count + " of their meshes are voxelised where they are at the time, not where they were at raid start.");
+            Plugin.LogDetail("[TraceSix] Doors, lockers, trunks and containers: " + doorCount + " found, " + movedCount + " things moved by an animation; " + _doors.Count + " of their meshes are voxelised where they are at the time, not where they were at raid start.");
             Plugin.LogDetail("[TraceSix] Lamp fixtures: " + _lampFixtures + " of the game's lamps have meshes of their own (" + _lampIds.Count + " meshes); "
                 + (GiConfig.LampFixtures.Value ? "they are IN the voxel world (Lamp Fixtures In The Voxel World is on)."
                                                : "they are left out of the voxel world, so a lamp neither lights nor is hidden by its own fixture."));
@@ -685,7 +706,7 @@ namespace TraceSix.Source
             if (!go.activeInHierarchy) _nCulledIn++;
             _taken.TryGetValue(r.GetInstanceID(), out int was);
             _taken[r.GetInstanceID()] = was | (near ? 1 : 0) | (far ? 2 : 0);
-            if (_doorIds.Contains(r.GetInstanceID()))
+            if (_doorIds.Contains(r.GetInstanceID()) || ext >= MovedLeast && _movedIds.Contains(r.GetInstanceID()))
             {
                 cand.door = r.transform;
                 cand.fine = cand.seen = l2w;
@@ -837,6 +858,18 @@ namespace TraceSix.Source
             m.SetFloat("_GiTint", 0f);
             m.SetFloat("_GiTwoSided", 1f);
             m.SetFloat("_GiEmit", 0f);
+            return m;
+        }
+
+        private static Material VoxMatOf(Cand k, int s, bool glow)
+        {
+            if (k.vox == null) k.vox = new Material[k.src.Length * 2];
+            int at = s * 2 + (glow ? 1 : 0);
+            if (!(k.vox[at] is null)) return k.vox[at];
+            Material src = k.src[s];
+            if (src == null) return null;
+            Material m = VoxMat(src, glow);
+            if (!glow || GiEmission.Of(src) != null) k.vox[at] = m;   // (its glow not known yet: asked for again)
             return m;
         }
 
@@ -1167,13 +1200,17 @@ namespace TraceSix.Source
                 a.p[m] = AoVolume("TraceSix Fine AO " + c + "+" + m, Res >> m);
                 a.n[m] = AoVolume("TraceSix Fine AO " + c + "-" + m, Res >> m);
                 a.lv.valid = false;
+                _aoResolve[c]?.Release();
+                _aoResolve[c] = null;
             }
         }
 
         // Into a cascade's finest copy (both facing sets: firstPass from the scratch or the light volume), then each coarser
         // copy from the one below. All in one frame, so the picture never sees half a cascade.
-        private static void ResolveAo(CommandBuffer cb, int c, int firstPass)
+        private static CommandBuffer ResolveAo(int c, int firstPass)
         {
+            if (_aoResolve[c] != null) return _aoResolve[c];
+            CommandBuffer cb = _aoResolve[c] = new CommandBuffer { name = "TraceSix Fine AO" };
             AoCascade a = _aoc[c];
             for (int sign = 0; sign < 2; sign++)
             {
@@ -1196,6 +1233,7 @@ namespace TraceSix.Source
                     }
                 }
             }
+            return cb;
         }
 
         private static void PublishAo(int c)
@@ -1214,11 +1252,8 @@ namespace TraceSix.Source
         private static void ReadAoFromLight()
         {
             EnsureAoTargets(2);
-            if (_aoCb == null) _aoCb = new CommandBuffer { name = "TraceSix Fine AO" };
-            _aoCb.Clear();
-            _aoCb.SetGlobalTexture(IdAoVolRead, _lv[0].vol);
-            ResolveAo(_aoCb, 2, _passAoFromVol);
-            GiGpuTimer.Run(_aoCb);
+            Shader.SetGlobalTexture(IdAoVolRead, _lv[0].vol);
+            GiGpuTimer.Run(ResolveAo(2, _passAoFromVol));
             AoCascade a = _aoc[2];
             a.lv.origin = _lv[0].origin;
             a.lv.valid = true;
@@ -1448,12 +1483,99 @@ namespace TraceSix.Source
         // for, so fewer, heavier frames - mostly under the loading screen. Then "Voxel Draws Per Frame" again.
         public static int startUpDrawBudget = 2000;
 
+        // "Voxel Draws Per Frame" is a frame's at 100 fps and under; shorter frames get their share, so a rebuild takes as long
+        // and weighs less on each.
+        private static int DrawsNow() => Mathf.CeilToInt(GiConfig.DrawBudget.Value * Mathf.Clamp(Time.unscaledDeltaTime * 100f, 0.4f, 1f));
+
+        // The scratch volume into a level's textures, slice by slice. The same draws every time but for the openings: with none
+        // in reach recorded once and played back.
+        private static CommandBuffer ResolveLevel(int l, bool glassNow)
+        {
+            Level lv = _lv[l];
+            float vsize = VoxelSize[l];
+            var slab = new Bounds(lv.nextOrigin + new Vector3(Res * vsize * 0.5f, Res * vsize * 0.5f, 0f), new Vector3(Res * vsize, Res * vsize, vsize));
+            // The openings anywhere near this volume, once (a voxel of margin), so each of the 128 slices
+            // tests those and not all ~560: the test per slice below is unchanged.
+            _holeNear.Clear();
+            if (l == 0 && GiConfig.OpenHoles.Value)
+            {
+                var all = new Bounds(lv.nextOrigin + Vector3.one * (Res * vsize * 0.5f), Vector3.one * ((Res + 2) * vsize));
+                for (int h = 0; h < _holes.Count; h++)
+                    if (_holes[h].bounds.Intersects(all)) _holeNear.Add(h);
+            }
+            RenderTexture glass = glassNow ? lv.glass : null;
+            if (lv.resolve != null && _holeNear.Count == 0 && lv.resolveInto != null && lv.resolveInto[0] == lv.vol && lv.resolveInto[1] == lv.col
+                && lv.resolveInto[2] == lv.faces && lv.resolveInto[3] == _nrm && lv.resolveInto[4] == lv.glow && lv.resolveInto[5] == glass
+                && lv.resolveInto[6] == lv.occA && lv.resolveInto[7] == lv.occB) return lv.resolve;
+            lv.resolveInto = _holeNear.Count == 0 ? new[] { lv.vol, lv.col, lv.faces, _nrm, lv.glow, glass, lv.occA, lv.occB } : null;
+            if (lv.resolve == null) lv.resolve = new CommandBuffer { name = "TraceSix Voxelize" };
+            CommandBuffer cb = lv.resolve;
+            cb.Clear();
+            for (int z = 0; z < Res; z++)
+            {
+                // The openings that reach this slice (fine volume only: a door is smaller than a coarse voxel).
+                int holes = 0;
+                if (l == 0 && GiConfig.OpenHoles.Value)
+                {
+                    slab.center = new Vector3(slab.center.x, slab.center.y, lv.nextOrigin.z + (z + 0.5f) * vsize);
+                    for (int i = 0; i < _holeNear.Count; i++)
+                    {
+                        Hole hole = _holes[_holeNear[i]];
+                        if (!hole.bounds.Intersects(slab)) continue;
+                        if (holes < MaxHoles) _holeBuf[holes] = hole.toBox;
+                        holes++;
+                    }
+                    _holesMost = Mathf.Max(_holesMost, holes);
+                    holes = Mathf.Min(holes, MaxHoles);
+                }
+                if (holes > 0) cb.SetGlobals("_GiHoles", _holeBuf);
+                cb.SetGlobalFloat(IdHoleCount, holes);
+                cb.SetGlobalFloat(IdSlice, z);
+                cb.SetRenderTarget(new RenderTargetIdentifier(lv.vol, 0, CubemapFace.Unknown, z));
+                cb.DrawProcedural(Matrix4x4.identity, _passMat, PassOpacity, MeshTopology.Triangles, 3);
+                cb.SetRenderTarget(new RenderTargetIdentifier(lv.col, 0, CubemapFace.Unknown, z));
+                cb.DrawProcedural(Matrix4x4.identity, _passMat, PassColour, MeshTopology.Triangles, 3);
+                cb.SetRenderTarget(new RenderTargetIdentifier(lv.faces, 0, CubemapFace.Unknown, z));
+                cb.DrawProcedural(Matrix4x4.identity, _passMat, PassFaces, MeshTopology.Triangles, 3);
+                cb.SetRenderTarget(new RenderTargetIdentifier(_nrm, 0, CubemapFace.Unknown, l * Res + z));
+                cb.DrawProcedural(Matrix4x4.identity, _passMat, PassNormals, MeshTopology.Triangles, 3);
+                if (lv.glow != null && _passGlow >= 0)
+                {
+                    cb.SetRenderTarget(new RenderTargetIdentifier(lv.glow, 0, CubemapFace.Unknown, z));
+                    cb.DrawProcedural(Matrix4x4.identity, _passMat, _passGlow, MeshTopology.Triangles, 3);
+                }
+                if (glassNow)
+                {
+                    cb.SetRenderTarget(new RenderTargetIdentifier(lv.glass, 0, CubemapFace.Unknown, z));
+                    cb.DrawProcedural(Matrix4x4.identity, _passMat, _passGlass, MeshTopology.Triangles, 3);
+                }
+            }
+            // Which blocks of the finished volume hold anything: 4 voxels a side, then 16 from those.
+            cb.SetGlobalTexture("_GiVolRead", lv.vol);
+            if (glassNow) cb.SetGlobalTexture("_GiGlassRead", lv.glass);
+            cb.SetGlobalFloat("_GiGlassReadOn", glassNow ? 1f : 0f);
+            for (int z = 0; z < OccA; z++)
+            {
+                cb.SetGlobalFloat(IdSlice, z);
+                cb.SetRenderTarget(new RenderTargetIdentifier(lv.occA, 0, CubemapFace.Unknown, z));
+                cb.DrawProcedural(Matrix4x4.identity, _passMat, PassOccA, MeshTopology.Triangles, 3);
+            }
+            cb.SetGlobalTexture("_GiOccRead", lv.occA);
+            for (int z = 0; z < OccB; z++)
+            {
+                cb.SetGlobalFloat(IdSlice, z);
+                cb.SetRenderTarget(new RenderTargetIdentifier(lv.occB, 0, CubemapFace.Unknown, z));
+                cb.DrawProcedural(Matrix4x4.identity, _passMat, PassOccB, MeshTopology.Triangles, 3);
+            }
+            return cb;
+        }
+
         private static void ContinueRebuild()
         {
             _scratchUsedAt = Time.unscaledTime;
             if (_rbLevel >= AoLevel) { ContinueAo(_rbLevel - AoLevel); return; }
             Level lv = _lv[_rbLevel];
-            int l = _rbLevel, budget = GiProbes.Ready ? GiConfig.DrawBudget.Value : Mathf.Max(GiConfig.DrawBudget.Value, startUpDrawBudget), drawn = 0;
+            int l = _rbLevel, budget = GiProbes.Ready ? DrawsNow() : Mathf.Max(GiConfig.DrawBudget.Value, startUpDrawBudget), drawn = 0;
             _cb.Clear();
             BindWrite(lv.nextOrigin, VoxelSize[l]);
             while (_rbIdx < _rbList.Count && drawn < budget)
@@ -1463,9 +1585,9 @@ namespace TraceSix.Source
                 ulong glow = GiLampGroups.On(k.group) ? k.glow : 0;
                 for (int s = 0; s < k.src.Length; s++)
                 {
-                    Material sm = k.src[s];
-                    if (sm == null) continue;
-                    _cb.DrawMesh(k.mesh, k.l2w, VoxMat(sm, GiEmission.Bit(glow, s)), s, 0);
+                    Material sm = VoxMatOf(k, s, GiEmission.Bit(glow, s));
+                    if (sm is null) continue;
+                    _cb.DrawMesh(k.mesh, k.l2w, sm, s, 0);
                     drawn++;
                 }
                 for (int s = 0; k.glass != null && _accumGlass != null && s < k.glass.Length; s++)
@@ -1479,84 +1601,18 @@ namespace TraceSix.Source
             _cb.ClearRandomWriteTargets();
             _rbDraws += drawn;
             _rbFrames++;
-            bool done = _rbIdx >= _rbList.Count;
+            bool done = _rbIdx >= _rbList.Count && drawn <= ResolveBeside;   // (else in the next frame, on its own)
+            bool glassNow = lv.glass != null && _accumGlass != null && _passGlass >= 0;
             if (done)
             {
-                // Everything is in the scratch volume: resolve it into the level's two textures, slice by
-                // slice, in this one frame, so readers only ever see a complete volume.
-                _cb.SetGlobalTexture("_GiAccumRead", _accum);
+                // Everything is in the scratch volume: resolved into the level's textures in this one frame, so readers only
+                // ever see a complete volume.
+                _cb.SetGlobalTexture(IdAccumRead, _accum);
                 _cb.SetGlobalTexture("_GiAccumGlowRead", _accumGlow);
-                bool glassNow = lv.glass != null && _accumGlass != null && _passGlass >= 0;
                 if (glassNow) _cb.SetGlobalTexture("_GiAccumGlassRead", _accumGlass);
-                float vsize = VoxelSize[l];
-                var slab = new Bounds(lv.nextOrigin + new Vector3(Res * vsize * 0.5f, Res * vsize * 0.5f, 0f), new Vector3(Res * vsize, Res * vsize, vsize));
-                // The openings anywhere near this volume, once (a voxel of margin), so each of the 128 slices
-                // tests those and not all ~560: the test per slice below is unchanged.
-                _holeNear.Clear();
-                if (l == 0 && GiConfig.OpenHoles.Value)
-                {
-                    var all = new Bounds(lv.nextOrigin + Vector3.one * (Res * vsize * 0.5f), Vector3.one * ((Res + 2) * vsize));
-                    for (int h = 0; h < _holes.Count; h++)
-                        if (_holes[h].bounds.Intersects(all)) _holeNear.Add(h);
-                }
-                for (int z = 0; z < Res; z++)
-                {
-                    // The openings that reach this slice (fine volume only: a door is smaller than a coarse voxel).
-                    int holes = 0;
-                    if (l == 0 && GiConfig.OpenHoles.Value)
-                    {
-                        slab.center = new Vector3(slab.center.x, slab.center.y, lv.nextOrigin.z + (z + 0.5f) * vsize);
-                        for (int i = 0; i < _holeNear.Count; i++)
-                        {
-                            Hole hole = _holes[_holeNear[i]];
-                            if (!hole.bounds.Intersects(slab)) continue;
-                            if (holes < MaxHoles) _holeBuf[holes] = hole.toBox;
-                            holes++;
-                        }
-                        _holesMost = Mathf.Max(_holesMost, holes);
-                        holes = Mathf.Min(holes, MaxHoles);
-                    }
-                    _cb.SetGlobals("_GiHoles", _holeBuf);
-                    _cb.SetGlobalFloat("_GiHoleCount", holes);
-                    _cb.SetGlobalFloat(IdSlice, z);
-                    _cb.SetRenderTarget(new RenderTargetIdentifier(lv.vol, 0, CubemapFace.Unknown, z));
-                    _cb.DrawProcedural(Matrix4x4.identity, _passMat, PassOpacity, MeshTopology.Triangles, 3);
-                    _cb.SetRenderTarget(new RenderTargetIdentifier(lv.col, 0, CubemapFace.Unknown, z));
-                    _cb.DrawProcedural(Matrix4x4.identity, _passMat, PassColour, MeshTopology.Triangles, 3);
-                    _cb.SetRenderTarget(new RenderTargetIdentifier(lv.faces, 0, CubemapFace.Unknown, z));
-                    _cb.DrawProcedural(Matrix4x4.identity, _passMat, PassFaces, MeshTopology.Triangles, 3);
-                    _cb.SetRenderTarget(new RenderTargetIdentifier(_nrm, 0, CubemapFace.Unknown, l * Res + z));
-                    _cb.DrawProcedural(Matrix4x4.identity, _passMat, PassNormals, MeshTopology.Triangles, 3);
-                    if (lv.glow != null && _passGlow >= 0)
-                    {
-                        _cb.SetRenderTarget(new RenderTargetIdentifier(lv.glow, 0, CubemapFace.Unknown, z));
-                        _cb.DrawProcedural(Matrix4x4.identity, _passMat, _passGlow, MeshTopology.Triangles, 3);
-                    }
-                    if (glassNow)
-                    {
-                        _cb.SetRenderTarget(new RenderTargetIdentifier(lv.glass, 0, CubemapFace.Unknown, z));
-                        _cb.DrawProcedural(Matrix4x4.identity, _passMat, _passGlass, MeshTopology.Triangles, 3);
-                    }
-                }
-                // Which blocks of the finished volume hold anything: 4 voxels a side, then 16 from those.
-                _cb.SetGlobalTexture("_GiVolRead", lv.vol);
-                if (glassNow) _cb.SetGlobalTexture("_GiGlassRead", lv.glass);
-                _cb.SetGlobalFloat("_GiGlassReadOn", glassNow ? 1f : 0f);
-                for (int z = 0; z < OccA; z++)
-                {
-                    _cb.SetGlobalFloat(IdSlice, z);
-                    _cb.SetRenderTarget(new RenderTargetIdentifier(lv.occA, 0, CubemapFace.Unknown, z));
-                    _cb.DrawProcedural(Matrix4x4.identity, _passMat, PassOccA, MeshTopology.Triangles, 3);
-                }
-                _cb.SetGlobalTexture("_GiOccRead", lv.occA);
-                for (int z = 0; z < OccB; z++)
-                {
-                    _cb.SetGlobalFloat(IdSlice, z);
-                    _cb.SetRenderTarget(new RenderTargetIdentifier(lv.occB, 0, CubemapFace.Unknown, z));
-                    _cb.DrawProcedural(Matrix4x4.identity, _passMat, PassOccB, MeshTopology.Triangles, 3);
-                }
             }
             GiGpuTimer.Run(_cb);
+            if (done) GiGpuTimer.Run(ResolveLevel(l, glassNow));
             StepLevel = l;
             StepKind = done ? 3 : 2;
             StepDraws = drawn;
@@ -1601,31 +1657,31 @@ namespace TraceSix.Source
         private static void ContinueAo(int c)
         {
             AoCascade a = _aoc[c];
-            int drawn = 0;
+            int budget = DrawsNow(), drawn = 0;
             _cb.Clear();
             BindWrite(a.lv.nextOrigin, AoVoxel[c]);
-            while (_rbIdx < _rbList.Count && drawn < GiConfig.DrawBudget.Value)
+            while (_rbIdx < _rbList.Count && drawn < budget)
             {
                 Cand k = _rbList[_rbIdx++];
                 if (k.mesh == null) continue;
                 for (int s = 0; s < k.src.Length; s++)
                 {
-                    Material sm = k.src[s];
-                    if (sm == null) continue;
-                    _cb.DrawMesh(k.mesh, k.l2w, VoxMat(sm, GiEmission.Bit(k.glow, s)), s, 0);
+                    Material sm = VoxMatOf(k, s, GiEmission.Bit(k.glow, s));
+                    if (sm is null) continue;
+                    _cb.DrawMesh(k.mesh, k.l2w, sm, s, 0);
                     drawn++;
                 }
             }
             _cb.ClearRandomWriteTargets();
             _rbDraws += drawn;
             _rbFrames++;
-            bool done = _rbIdx >= _rbList.Count;
+            bool done = _rbIdx >= _rbList.Count && drawn <= ResolveBeside;
+            GiGpuTimer.Run(_cb);
             if (done)
             {
-                _cb.SetGlobalTexture("_GiAccumRead", _accum);
-                ResolveAo(_cb, c, _passAoVox);
+                Shader.SetGlobalTexture(IdAccumRead, _accum);
+                GiGpuTimer.Run(ResolveAo(c, _passAoVox));
             }
-            GiGpuTimer.Run(_cb);
             StepLevel = AoLevel + c;
             StepKind = done ? 3 : 2;
             StepDraws = drawn;
@@ -1755,7 +1811,7 @@ namespace TraceSix.Source
                 }
                 string why;
                 bool taken = _taken.TryGetValue(id, out int f);
-                if (taken) why = "IN the " + (f == 3 ? "fine and coarse volumes" : (f == 1 ? "fine volume only" : "coarse volumes only")) + (_doorIds.Contains(id) ? " (a door part)" : "");
+                if (taken) why = "IN the " + (f == 3 ? "fine and coarse volumes" : (f == 1 ? "fine volume only" : "coarse volumes only")) + (_doorIds.Contains(id) || _movedIds.Contains(id) ? " (a door part)" : "");
                 else if (!go.activeInHierarchy) why = "OUT: its object is switched off";
                 else if (_lampIds.Contains(id) && !GiConfig.LampFixtures.Value) why = "OUT: part of a lamp's own fixture";
                 else if (go.layer == _layerCulling && !GiConfig.CullLayer.Value) why = "OUT: on the 'CullingMask' layer (Voxelise Culling-Layer Geometry is off)";

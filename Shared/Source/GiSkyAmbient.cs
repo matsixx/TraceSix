@@ -22,6 +22,7 @@ namespace TraceSix.Source
     //  - Else the game's ambient SH minus the fake sunlight bounce its sky bakes into it (GiSkyAmbient.Game.cs of each
     //    version): a directional light from below, on the far side from the sun, coloured by the sun light's COLOUR and
     //    a curve of sun height but never by its intensity, so it stays on after the game has turned the sun off.
+    //  - None at all on the maps the game shows none in (GiRaid.NoSkyMap).
     internal static partial class GiSkyAmbient
     {
         public static bool removeFakeSunBounce = true;   // false = the game's SH unchanged (A/B)
@@ -72,6 +73,7 @@ namespace TraceSix.Source
         // The log's words for where the sky light comes from.
         internal static string Describe()
         {
+            if (GiRaid.NoSkyMap) return "nothing (a map without sky light)";
             if (!FromCloudSix) return "the game's ambient" + (lastSource.Length > 0 ? " (" + lastSource + ")" : "");
             Vector3 game = UpValue(gameVectors);
             Pack(cloudSixSh, scratchVectors);
@@ -318,12 +320,18 @@ namespace TraceSix.Source
         private static void Publish()
         {
             string source;
-            bool cloudSix = false;
-            if (!GiConfig.SkyFromCloudSix.Value) source = "Sky Light From CloudSix is off";
+            bool cloudSix = false, none = GiRaid.NoSkyMap;
+            if (none) source = "";
+            else if (!GiConfig.SkyFromCloudSix.Value) source = "Sky Light From CloudSix is off";
             else if (Shader.GetGlobalTexture(SkyMapName) == null) source = "CloudSix publishes no sky: needs its SkyDome mode, custom sky and Publish Sky For Reflections";
             else if (!haveCloudSix || Time.unscaledTime - cloudSixReadTime > StaleSeconds) source = "";   // reading it: not worth a line
             else { source = "CloudSix"; cloudSix = true; }
-            if (cloudSix)
+            if (none)
+            {
+                System.Array.Clear(skyVectors, 0, skyVectors.Length);
+                skyVectors[6].w = 1f;
+            }
+            else if (cloudSix)
             {
                 Pack(cloudSixSh, skyVectors);
                 skyVectors[6].w = 1f;

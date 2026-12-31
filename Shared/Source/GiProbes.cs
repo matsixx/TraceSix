@@ -1036,7 +1036,7 @@ namespace TraceSix.Source
             // "Lighter Light Cells": while the ray-traced light lights the picture the cells only answer the third
             // bounce on and the rays that meet nothing - updated every other frame, and not blended (below)
             bool lighter = GiRt.Applying && !GiTest.RtFullCells;
-            if (lighter && (Time.frameCount & 1) == 1) return;
+            if (lighter && !_half && (Time.frameCount & 1) == 1) return;
             if (GiConfig.Between.Value != _between)
             {
                 _between = GiConfig.Between.Value;
@@ -1048,6 +1048,17 @@ namespace TraceSix.Source
                 Redo(cam, lighter);
                 if (Ready) break;   // filled: the light comes on, the rest at the usual rate
             }
+        }
+
+        private const int SettleSweeps = 8;   // a volume's sweeps until its light has all but stopped changing
+
+        // The volumes have just been filled, or a lamp or door has just changed.
+        private static bool Settling()
+        {
+            if (_wake.w > 0f || _wakeNext.Count > 0) return true;
+            for (int l = 0; l < Levels; l++)
+                if ((l != 1 || _between) && (_g[l].sweeps < SettleSweeps || _rushLeft[l] > 0)) return true;
+            return false;
         }
 
         // GiGpuTimer's name for the update's run (its buffer's name and Redo's)
@@ -1065,7 +1076,9 @@ namespace TraceSix.Source
                     GiGpuTimer.Run(_cb2);
                     EndRedo(_halfC);
                 }
-                return;
+                // Ray-Traced Light Cells: the next redo begins at once while the light settles (its rays then have a frame to
+                // come back; begun and finished in one frame, the picture would wait for them)
+                if (lighter || !GiRtCells.Wanted || GiTest.CellHurry < 0 || (GiTest.CellHurry == 0 && !Settling())) return;
             }
             // Whose turn: while the volumes are first filling, the one in use that is furthest behind (so the
             // picture can start as soon as all are done twice, whatever their place in the round); then the round.
@@ -1194,16 +1207,20 @@ namespace TraceSix.Source
             ReadStates(c);
             GiGpuTimer.Pass(_cb, RedoTimed, "ray marks");
             if (whole || upTo >= 3) MarkRays();
+            // A redo over two frames (GiConfig.SplitRedo): the rays this frame; what follows goes into _cb2 for the next, with every value its
+            // passes read set again (other buffers run in between). Meanwhile the picture reads the volumes as they are.
+            bool split = GiConfig.SplitRedo.Value && Ready && _scatterNow && upTo == 0 && GiTest.VolTwice == 0, rtGo = false;
             for (int again = !whole && upTo < 4 ? 0 : GiTest.VolTwice == 2 ? 2 : 1; again > 0; again--)
             {
-                if (GiRtCells.Trace(_cb, _mat, _ray, cp)) continue;              // "Ray-Traced Light Cells": on the real triangles
+                if (rtGo = GiRtCells.Start(_cb, _mat, _ray, cp))                 // "Ray-Traced Light Cells": on the real triangles
+                {
+                    if (!split) GiRtCells.Finish(_cb, _mat, _ray, RedoTimed);
+                    continue;
+                }
                 GiGpuTimer.Pass(_cb, RedoTimed, "rays: voxel march");
                 _cb.SetRenderTarget(GiMrt.Of(_ray, _rayDist), _ray);             // its rays (and how far each went), where a cell shoots
                 _cb.DrawProcedural(Matrix4x4.identity, _mat, PassTrace, MeshTopology.Triangles, 3);
             }
-            // A redo over two frames (GiConfig.SplitRedo): the rays this frame; what follows goes into _cb2 for the next, with every value its
-            // passes read set again (other buffers run in between). Meanwhile the picture reads the volumes as they are.
-            bool split = GiConfig.SplitRedo.Value && Ready && !lighter && _scatterNow && upTo == 0 && GiTest.VolTwice == 0 && !rtCells;
             CommandBuffer cb = _cb;
             string timed = RedoTimed;
             if (split)
@@ -1232,6 +1249,7 @@ namespace TraceSix.Source
                 cb.SetGlobalVector(IdNewMin, new Vector4(g.min.x, g.min.y, g.min.z, young));
                 cb.SetGlobalMatrix(IdRayRot, rayRot);
                 cb.SetGlobalFloat(IdRayHold, BudgetOn ? _hold[c] : 0f);
+                if (rtGo) GiRtCells.Finish(cb, _mat, _ray, timed);
             }
             if (_scatterNow)
             {

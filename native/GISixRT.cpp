@@ -44,6 +44,7 @@
 #include "build/GISixRTTrace.h"   // g_GISixRTTrace: the trace shader as DXIL (build.bat compiles it)
 #include "build/GISixRTAo.h"      // g_GISixRTAo: its CSAo, the ray-traced ambient occlusion
 #include "build/GISixRTRefl.h"    // g_GISixRTRefl: its CSRefl, SSRSix's off-screen reflection rays
+#include "build/GISixRTCells.h"   // g_GISixRTCells: its CSCells, the light cells' rays
 #include "build/GISixRTSun.h"     // g_GISixRTSun: its CSSun, the sun's shadow for the picture
 #include "build/GISixRTSunMap.h"  // g_GISixRTSunMap: its CSSunMap, the fog's sun shadow map
 #include "build/GISixRTWind.h"     // g_GISixRTWind: GISixRTWind.hlsl's CSWind, the trees' wind
@@ -125,6 +126,58 @@ static void Wait11(UINT64 v) { gLastWait11 = v; gCtx11_4->Wait(gFence11.Get(), v
 static void Signal12(UINT64 v) { gSignalBy[v & 255] = 2; gLastSignal12 = v; gCompute->Signal(gFence12.Get(), v); }
 static HANDLE gFenceEvent = nullptr;
 
+// Step markers: each list of ours writes, at the start of every step, that step's number into memory the CPU reads, and when all before
+// it is done the number of the last one done. When our work stops, the report names the step - also while the device still stands and on
+// drivers without DRED. A row per list, reused in turn. Written on the render thread, read by the drop-out watch.
+static const int kMarkRows = 32, kMarkSteps = 48;
+struct MarkRow { const char* list = nullptr; UINT64 done = 0; int n = 0; const char* step[kMarkSteps] = {}; int arg[kMarkSteps] = {}; };
+static MarkRow gMarkRow[kMarkRows];
+static ComPtr<ID3D12Resource> gMarkBuf;
+static volatile UINT32* gMarkMem = nullptr;   // 2 a row: the step begun, the last step done
+static int gMarkNext = 0;
+static std::pair<void*, int> gMarkOf[16];     // each list's row while it is recorded
+static int MarkRowOf(ID3D12GraphicsCommandList4* L)
+{
+    for (auto& e : gMarkOf) if (e.first == (void*)L) return e.second;
+    return -1;
+}
+static void MarkWrite(ID3D12GraphicsCommandList4* L, int row, int begun, int done)
+{
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p[2] = {};
+    D3D12_WRITEBUFFERIMMEDIATE_MODE m[2] = { D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN };
+    D3D12_GPU_VIRTUAL_ADDRESS at = gMarkBuf->GetGPUVirtualAddress() + 8ull * row;
+    p[0].Dest = at + 4; p[0].Value = (UINT32)done;
+    p[1].Dest = at; p[1].Value = (UINT32)begun;
+    L->WriteBufferImmediate(begun > 0 ? 2 : 1, p, m);
+}
+// A list just reset: its row (what: static text).
+static void MarkBegin(ID3D12GraphicsCommandList4* L, const char* what)
+{
+    if (!gMarkMem) return;
+    int row = gMarkNext++ % kMarkRows;
+    MarkRow& r = gMarkRow[row];
+    r.list = what; r.done = 0; r.n = 0;
+    gMarkMem[2 * row] = gMarkMem[2 * row + 1] = 0;
+    for (auto& e : gMarkOf) if (e.first == (void*)L || !e.first) { e = { (void*)L, row }; return; }
+}
+static void Mark(ID3D12GraphicsCommandList4* L, const char* step, int arg = -1)
+{
+    int row = gMarkMem ? MarkRowOf(L) : -1;
+    if (row < 0) return;
+    MarkRow& r = gMarkRow[row];
+    if (r.n >= kMarkSteps) return;
+    r.step[r.n] = step; r.arg[r.n] = arg;
+    r.n++;
+    MarkWrite(L, row, r.n, r.n - 1);
+}
+static void MarkEnd(ID3D12GraphicsCommandList4* L)
+{
+    int row = gMarkMem ? MarkRowOf(L) : -1;
+    if (row >= 0) MarkWrite(L, row, 0, gMarkRow[row].n);
+}
+// The lists sent since the last call: done at fence value v.
+static void MarkSent(UINT64 v) { for (MarkRow& r : gMarkRow) if (r.list && r.done == 0) r.done = v; }
+
 // Our device lost - a GPU reset (TDR), the driver's
 // or ours - or our GPU work stalled for good: the ray tracing stops for the session. Nothing is rebuilt (seconds of GPU work
 // straight after a reset is how one reset becomes the next) and nothing more is sent or waited for (OnRenderEvent).
@@ -168,6 +221,7 @@ static const char* DredOp(D3D12_AUTO_BREADCRUMB_OP op)
     }
 }
 static FILE* gReport = nullptr;
+static void SceneReport();   // (what was in the scene: below the scene)
 static std::mutex gReportMutex;   // (the drop-out watch's thread and the render thread's GiveUp)
 static bool gReportedOnce = false;
 static const char* RemovedName(HRESULT h)
@@ -192,6 +246,30 @@ static void ReportLine(const char* fmt, ...)
     Log("%s", buf);
     if (gReport) { fprintf(gReport, "%s\n", buf); fflush(gReport); }
 }
+// What the card was at in our lists (reached: the shared fence's last value).
+static void MarkReport(UINT64 reached)
+{
+    if (!gMarkMem) { ReportLine("[TraceSixRT] Steps: this driver writes no step markers."); return; }
+    int open = 0;
+    for (int k = 0; k < kMarkRows; k++)
+    {
+        int row = (gMarkNext + k) % kMarkRows;   // (oldest first)
+        const MarkRow& r = gMarkRow[row];
+        if (!r.list || (r.done != 0 && r.done <= reached)) continue;
+        int begun = (int)gMarkMem[2 * row], done = (int)gMarkMem[2 * row + 1];
+        if (begun > r.n || done > r.n || begun < 0 || done < 0) continue;
+        if (r.n > 0 && done >= r.n) continue;
+        open++;
+        if (begun == 0) { ReportLine("[TraceSixRT] Steps: list '%s' (for step %llu, %d steps) had not begun.", r.list, r.done, r.n); continue; }
+        char at[600];
+        int len = 0;
+        for (int i = done; i < begun && i < r.n && len < 480; i++)
+            len += snprintf(at + len, sizeof(at) - len, r.arg[i] >= 0 ? "%s%s (%d)" : "%s%s", i > done ? ", " : "", r.step[i], r.arg[i]);
+        ReportLine("[TraceSixRT] Steps: list '%s' (for step %llu) had done %d of its %d steps; begun and not done: %s.", r.list, r.done, done, r.n, len > 0 ? at : "none");
+    }
+    if (!open) ReportLine("[TraceSixRT] Steps: every list of ours had finished.");
+}
+static UINT64 gMarkReached = 0;   // (the fence's last value before a removal sets it to UINT64_MAX)
 static void DredReport(const char* why, ID3D12Device* dev12, ID3D11Device* dev11, const char* note1 = nullptr, const char* note2 = nullptr)
 {
     std::lock_guard<std::mutex> lock(gReportMutex);
@@ -216,6 +294,8 @@ static void DredReport(const char* why, ID3D12Device* dev12, ID3D11Device* dev11
                (unsigned long)r12, RemovedName(r12), (unsigned long)r11, RemovedName(r11));
     if (note1) ReportLine("%s", note1);
     if (note2) ReportLine("%s", note2);
+    MarkReport(gMarkReached);
+    SceneReport();
     if (!gDredOn || !dev12) ReportLine("[TraceSixRT] GPU crash report: DRED was not on.");
     else
     {
@@ -264,6 +344,7 @@ static void GiveUp(const char* why)
     gGaveUp = true;
     gStatus = RT_CRASHED;
     gSceneReady = 0;
+    { UINT64 c = gFence12 ? gFence12->GetCompletedValue() : 0; if (c != UINT64_MAX) gMarkReached = c; }
     // the GPU report (DRED): a stall first removes our device, or DRED has nothing to give
     if (g12 && !DeviceLost()) g12->RemoveDevice();
     DredReport(why, g12.Get(), g11.Get());
@@ -291,14 +372,23 @@ static void StartLostWatch()
     {
         Watch* w = (Watch*)p;
         // The shared fence read every poll: a removed device sets it to UINT64_MAX, so the last value before that is kept.
+        // Work sent and the fence standing still for kStuck polls (counted in polls: a sleeping PC's hours do not count) = the card's queue
+        // is stuck without the driver resetting it, the game frozen in it for good: our device is taken away - its fences then read as
+        // done, which may let the game go on without the ray tracing.
         UINT64 seen = 0;
         ULONGLONG seenAt = GetTickCount64();
+        const int kStuck = 120;
+        int polls = 0;
+        bool stuck = false;
         while (WaitForSingleObject(w->ev, 100) != WAIT_OBJECT_0
                && SUCCEEDED(w->d11->GetDeviceRemovedReason()) && SUCCEEDED(w->d12->GetDeviceRemovedReason()))
         {
             UINT64 c = w->shared ? w->shared->GetCompletedValue() : 0;
-            if (c != UINT64_MAX && c != seen) { seen = c; seenAt = GetTickCount64(); }
+            if (c != UINT64_MAX && c != seen) { seen = c; seenAt = GetTickCount64(); polls = 0; }
+            else if (c != UINT64_MAX && (gLastSignal12 > c || gLastSignal11 > c)) { if (++polls >= kStuck) { stuck = true; break; } }
+            else polls = 0;
         }
+        gMarkReached = seen;
         unsigned long long still = GetTickCount64() - seenAt;
         UINT64 waited = gLastWait11, handed = gLastSignal11, traced = gLastSignal12;
         char fence[360], verdict[300];
@@ -316,7 +406,7 @@ static void StartLostWatch()
                      "not delivered it.", seen + 1);
         else
             snprintf(verdict, sizeof(verdict), "[TraceSixRT] GPU drop-out: the next step (%llu) was TraceSix waiting out its own queues (%d).", seen + 1, by);
-        DredReport("The GPU dropped out (seen by the watch)", w->d12.Get(), w->d11.Get(), fence, verdict);
+        DredReport(stuck ? "The GPU stood still (seen by the watch)" : "The GPU dropped out (seen by the watch)", w->d12.Get(), w->d11.Get(), fence, verdict);
         if (SUCCEEDED(w->d12->GetDeviceRemovedReason()))
         {
             w->d12->RemoveDevice();   // DRED's step record is only there once the device is removed
@@ -364,6 +454,7 @@ static void DropScene();
 static void DropPipeline();
 static void DropDynamic();
 
+static ComPtr<ID3D12Resource> MakeBuffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
 static bool EnsureDevices(ID3D11Resource* anyUnityResource)
 {
     if (!anyUnityResource) return false;
@@ -442,6 +533,18 @@ static bool EnsureDevices(ID3D11Resource* anyUnityResource)
     }
     CloseHandle(h);
     gFenceValue = 0;
+    gMarkMem = nullptr;
+    gMarkBuf.Detach();   // (never freed: the watch may read it)
+    for (auto& e : gMarkOf) e = { nullptr, -1 };
+    for (MarkRow& r : gMarkRow) r = MarkRow{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3 = {};
+    if (SUCCEEDED(g12->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3)))
+        && (o3.WriteBufferImmediateSupportFlags & D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE))
+    {
+        gMarkBuf = MakeBuffer(8 * kMarkRows, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        void* p = nullptr;
+        if (gMarkBuf && SUCCEEDED(gMarkBuf->Map(0, nullptr, &p))) gMarkMem = (volatile UINT32*)p;
+    }
     if (!gFenceEvent) gFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     Log("[TraceSixRT] D3D12 device on '%s', ray tracing tier %d.%d", name, (int)o5.RaytracingTier / 10, (int)o5.RaytracingTier % 10);
     double vu1 = 0.0, vb1 = 0.0, vs1 = 0.0;
@@ -453,8 +556,31 @@ static bool EnsureDevices(ID3D11Resource* anyUnityResource)
     return true;
 }
 
+//--- broken shapes ---------------------------------------------------------------------------------------
+// A ray that enters an object placed with no size (or flat, or with a broken number) is turned into that object's space by an inverse
+// that does not exist: endless and broken numbers, which RX 7000 cards are known to choke on (RayOk). Such objects stay out.
+static std::atomic<int> gShapesOut{0};   // placements left out (this session)
+static int gCornersMended = 0, gPartsOut = 0;   // the map's: corners with broken numbers, submeshes whose indices name corners past the mesh's
+static const float kAwayPlace[12] = { 0.01f, 0, 0, 0, 0, 0.01f, 0, -5000.0f, 0, 0, 0.01f, 0 };
+static bool Finite(float v) { UINT32 b; memcpy(&b, &v, 4); return (b & 0x7f800000u) != 0x7f800000u; }
+static bool Placeable(const float* m)   // rows 0-2 of object-to-world
+{
+    for (int k = 0; k < 12; k++) if (!Finite(m[k])) return false;
+    double big = 0.0;
+    for (int c = 0; c < 3; c++)
+    {
+        double l = (double)m[c] * m[c] + (double)m[4 + c] * m[4 + c] + (double)m[8 + c] * m[8 + c];
+        if (l > big) big = l;
+        if (fabs(m[4 * c + 3]) > 1.0e6f) return false;
+    }
+    big = sqrt(big);
+    double det = (double)m[0] * ((double)m[5] * m[10] - (double)m[6] * m[9]) - (double)m[1] * ((double)m[4] * m[10] - (double)m[6] * m[8])
+               + (double)m[2] * ((double)m[4] * m[9] - (double)m[5] * m[8]);
+    return big > 1.0e-4 && big < 1.0e6 && fabs(det) > 1.0e-7 * big * big * big;
+}
+
 //--- buffers --------------------------------------------------------------------------------------------
-static ComPtr<ID3D12Resource> MakeBuffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
+static ComPtr<ID3D12Resource> MakeBuffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags)
 {
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = heap;
@@ -549,9 +675,10 @@ static std::vector<int> gVarMeshIn, gVarFirstIn, gVarTilesIn, gInstVarIn;
 static std::mutex gSceneMutex;
 
 static ComPtr<ID3D12Resource> gPos, gIdx, gTlas, gInstBuf;
-// Doors: the top level is built to be refreshed (ALLOW_UPDATE). C# sends the placed instances that moved
-// (RtUpdateInstances); the next trace writes their transforms into gInstBuf and refreshes gTlas in place first.
-static ComPtr<ID3D12Resource> gTlasUpd;                 // the refresh's scratch
+// Doors, trees: C# sends the placed instances that moved (RtUpdateInstances); the next trace writes their transforms into gInstDef
+// and builds the top level anew into gTlasAlt, which then changes places with gTlas. Never in place, never PERFORM_UPDATE: the
+// DXR spec's own advice for a top level, and rays still under way keep the one they started with.
+static ComPtr<ID3D12Resource> gTlasAlt, gTlasUpd;       // the spare one; the build's scratch
 static D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS gTlasIn = {};
 static std::vector<int> gInstSlot;                      // C#'s instance index -> its slot in gInstBuf (-1: not placed)
 static std::mutex gInstMutex;
@@ -565,7 +692,7 @@ static ComPtr<ID3D12Resource> gInstDef;
 static const int kMaxMoved = 4096;
 // The instances holding see-through glass in a top level of their own (t25), over the same bottom levels: the rays' looks for
 // glass (GlassThrough, GlassNearest) skip the rest of the map. Doors have glass too: refreshed when one of its instances moves.
-static ComPtr<ID3D12Resource> gGlassTlas, gGlassDef, gGlassUpd;
+static ComPtr<ID3D12Resource> gGlassTlas, gGlassAlt, gGlassDef, gGlassUpd;   // (built anew into the spare one, as gTlas)
 static D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS gGlassIn = {};
 static std::unordered_map<int, int> gGlassSlot;         // a slot in gInstDef -> its slot in gGlassDef
 static std::atomic<int> gGlassWhole{0};                 // 1: the looks go through the whole map's top level (SixBench)
@@ -574,9 +701,9 @@ static ComPtr<ID3D12Resource> gInstUp[8];
 // the build (RtSetWindMeshes: where each one's normal, uv0-uv2 and colour sit in its position stream, its listed submeshes'
 // kinds); the build keeps 4 float4 a vertex of those (gWindAttr: normal + colour alpha, uv0, uv1.xyz + kind, uv2) and each
 // one's geometry. Each sway frame (RtSetTreeWind) the nearest trees hold a slot: CSWind (GISixRTWind.hlsl, Nature/SpeedTreeEFT's
-// shadow-caster vertex wind) writes their positions into the slot's buffer, the slot's bottom level (built when it takes a
-// tree, refitted after) stands in for the tree's own in its instance, and the top level is refreshed in place with the
-// sway's transforms. A hit still finds its triangle's indices and texture coordinates through the instance's rows: the
+// shadow-caster vertex wind) writes their positions into the slot's buffer, a bottom level built over them stands in
+// for the tree's own in its instance, and the top level is built again with the sway's transforms. A hit still finds its
+// triangle's indices and texture coordinates through the instance's rows: the
 // slot's geometry is the mesh's, in the same order.
 struct WindMesh { UINT64 vBase = 0, aByte = 0; UINT verts = 0; D3D12_GPU_VIRTUAL_ADDRESS blas = 0; std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geos; };
 static std::unordered_map<int, WindMesh> gWindMeshes;   // by mesh (as RtSetScene took them)
@@ -589,9 +716,10 @@ static const int kWindSlots = 32;
 struct WindSlot
 {
     int inst = -1, mesh = -1;   // its tree (C#'s instance index) and that one's mesh
-    bool built = false;         // its bottom level built over this tree: refitted from here on
-    ComPtr<ID3D12Resource> pos, blas, scratch;
-    UINT64 posCap = 0, blasCap = 0, scratchCap = 0;
+    bool built = false;         // its bottom levels made for this tree
+    int cur = 0;                // the one of the two in its instance: each sway frame builds the other anew
+    ComPtr<ID3D12Resource> pos, blas[2], scratch;
+    UINT64 posCap = 0, blasCap[2] = {}, scratchCap = 0;
 };
 static WindSlot gWindSlot[kWindSlots];
 static std::mutex gWindMutex;
@@ -624,10 +752,10 @@ static void DropScene()
 {
     gSceneReady = 0;
     DropDynamic();
-    gTlas.Reset(); gInstBuf.Reset(); gBlasPools.clear(); gPos.Reset(); gIdx.Reset(); gGeoBuf.Reset();
+    gTlas.Reset(); gTlasAlt.Reset(); gInstBuf.Reset(); gBlasPools.clear(); gPos.Reset(); gIdx.Reset(); gGeoBuf.Reset();
     gUV.Reset(); gTileBuf.Reset(); gCol.Reset(); gAtlasTex = SharedTex{}; gAtlasLowTex = SharedTex{}; gMatTile = gMatCols = gMatTiles = 0; gDescDirty = true;
     gTlasUpd.Reset(); gInstSlot.clear(); gRefreshes = 0; gInstDef.Reset();
-    gGlassTlas.Reset(); gGlassDef.Reset(); gGlassUpd.Reset(); gGlassSlot.clear();
+    gGlassTlas.Reset(); gGlassAlt.Reset(); gGlassDef.Reset(); gGlassUpd.Reset(); gGlassSlot.clear();
     for (auto& u : gInstUp) u.Reset();
     gWindMeshes.clear(); gInstMeshOf.clear(); gWindAttr.Reset(); gWindLogged = false;
     for (auto& w : gWindSlot) w = WindSlot{};
@@ -742,6 +870,7 @@ static void BuildScene()
     if (!WaitIdle()) return;
     DropScene();
     const double mb = 1.0 / 1048576.0;
+    gCornersMended = gPartsOut = 0;
     double vramBefore = 0.0, vramBudget = 0.0, vramSys = 0.0;
     bool vramRead = VramNow(vramBefore, vramBudget, vramSys);
 
@@ -927,6 +1056,11 @@ static void BuildScene()
                     memcpy(hv, v, 6);
                     p[0] = Half(hv[0]); p[1] = Half(hv[1]); p[2] = Half(hv[2]);
                 }
+                if (!Finite(p[0]) || !Finite(p[1]) || !Finite(p[2]))   // (onto the corner before it: its triangles come to nothing or stay near)
+                {
+                    if (i > 0) memcpy(p, p - 3, 12); else p[0] = p[1] = p[2] = 0.0f;
+                    gCornersMended++;
+                }
             }
             // texture coordinates (0, 0 without them)
             float* u = uvOut + (uBase[s.mesh] - uFirst) * 2;   // (only meshes that need them)
@@ -961,6 +1095,16 @@ static void BuildScene()
             // indices as the mesh has them (16-bit ones stay 16-bit), the region padded to 4 bytes with zeros
             BYTE* q = idxOut + (iByte[s.mesh] - ibFirst);
             const BYTE* ip = base + s.iOff;
+            // (every index inside the corners: a build reading past them is undefined; a part with one is left out)
+            for (int k = 0; k < md.subCount; k++)
+            {
+                SubDesc& sd = subs[md.firstSub + k];
+                if (sd.indexCount < 3 || sd.baseVertex < 0 || sd.indexStart < 0 || (UINT64)sd.indexStart + (UINT64)sd.indexCount > iCount[s.mesh]) continue;
+                UINT32 hi = 0;
+                if (idx16[s.mesh]) { const UINT16* x = (const UINT16*)ip + sd.indexStart; for (int j = 0; j < sd.indexCount; j++) hi = x[j] > hi ? x[j] : hi; }
+                else { const UINT32* x = (const UINT32*)ip + sd.indexStart; for (int j = 0; j < sd.indexCount; j++) hi = x[j] > hi ? x[j] : hi; }
+                if ((UINT64)hi + (UINT64)sd.baseVertex >= (UINT64)md.vertexCount) { sd.indexCount = 0; gPartsOut++; }
+            }
             size_t iLen = (size_t)iCount[s.mesh] * (idx16[s.mesh] ? 2 : 4);
             memcpy(q, ip, iLen);
             if ((size_t)iLenB[s.mesh] > iLen) memset(q + iLen, 0, (size_t)iLenB[s.mesh] - iLen);
@@ -1257,10 +1401,12 @@ static void BuildScene()
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> id;
     id.reserve(instMesh.size());
     gInstSlot.assign(instMesh.size(), -1);
+    int shapesOut = 0;
     for (size_t i = 0; i < instMesh.size(); i++)
     {
         int m = instMesh[i];
         if (m < 0 || m >= (int)n || !blasAddr[m]) continue;
+        if (!Placeable(&instMat[12 * i])) { gShapesOut++; shapesOut++; continue; }
         gInstSlot[i] = (int)id.size();
         D3D12_RAYTRACING_INSTANCE_DESC d = {};
         memcpy(d.Transform, &instMat[12 * i], sizeof(d.Transform));
@@ -1288,6 +1434,9 @@ static void BuildScene()
         id.push_back(d);
     }
     if (id.empty()) { Log("[TraceSixRT] no instances to place"); gStatus = RT_BUILD_FAILED; DropScene(); return; }
+    if (shapesOut || gCornersMended || gPartsOut)
+        Log("[TraceSixRT] Broken shapes kept out: %d placed with no size or broken numbers, %d corner(s) with broken numbers, %d part(s) naming corners their mesh has not.",
+            shapesOut, gCornersMended, gPartsOut);
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> glassId;
     gGlassSlot.clear();
     for (size_t i = 0; i < id.size(); i++)
@@ -1303,22 +1452,21 @@ static void BuildScene()
     }
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tin = {};
     tin.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-    tin.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+    tin.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
     tin.NumDescs = (UINT)id.size();
     tin.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
     tin.InstanceDescs = gInstDef->GetGPUVirtualAddress();
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tp = {};
     g12->GetRaytracingAccelerationStructurePrebuildInfo(&tin, &tp);
     gTlas = MakeBuffer(tp.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    gTlasUpd = MakeBuffer(tp.UpdateScratchDataSizeInBytes > 0 ? tp.UpdateScratchDataSizeInBytes : 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    gTlasAlt = MakeBuffer(tp.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    gTlasUpd = MakeBuffer(tp.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     gTlasIn = tin;
-    ComPtr<ID3D12Resource> tscratch = MakeBuffer(tp.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (!gTlas || !tscratch) { gStatus = RT_BUILD_FAILED; DropScene(); return; }
+    if (!gTlas || !gTlasAlt || !gTlasUpd) { gStatus = RT_BUILD_FAILED; DropScene(); return; }
     // the glass's own top level (none in the map: an empty one, which every ray misses at once)
     const UINT64 glassBytes = std::max<size_t>(glassId.size(), 1) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
     ComPtr<ID3D12Resource> glassUp = MakeBuffer(glassBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     gGlassDef = MakeBuffer(glassBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-    ComPtr<ID3D12Resource> glassScratch;
     if (glassUp && gGlassDef)
     {
         void* p = nullptr;
@@ -1331,10 +1479,10 @@ static void BuildScene()
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO gp = {};
         g12->GetRaytracingAccelerationStructurePrebuildInfo(&gGlassIn, &gp);
         gGlassTlas = MakeBuffer(std::max<UINT64>(gp.ResultDataMaxSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        gGlassUpd = MakeBuffer(std::max<UINT64>(gp.UpdateScratchDataSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        glassScratch = MakeBuffer(std::max<UINT64>(gp.ScratchDataSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        gGlassAlt = MakeBuffer(std::max<UINT64>(gp.ResultDataMaxSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        gGlassUpd = MakeBuffer(std::max<UINT64>(gp.ScratchDataSizeInBytes, 256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     }
-    const bool glassOwn = gGlassTlas && gGlassUpd && glassScratch;
+    const bool glassOwn = gGlassTlas && gGlassAlt && gGlassUpd;
     if (!glassOwn) { gGlassTlas.Reset(); gGlassSlot.clear(); }   // (the looks for glass then go through the whole map's, by its mask)
     BeginBuildList();
     gBuildList->CopyBufferRegion(gInstDef.Get(), 0, gInstBuf.Get(), 0, id.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
@@ -1346,7 +1494,7 @@ static void BuildScene()
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tb = {};
     tb.Inputs = tin;
     tb.DestAccelerationStructureData = gTlas->GetGPUVirtualAddress();
-    tb.ScratchAccelerationStructureData = tscratch->GetGPUVirtualAddress();
+    tb.ScratchAccelerationStructureData = gTlasUpd->GetGPUVirtualAddress();
     gBuildList->BuildRaytracingAccelerationStructure(&tb, 0, nullptr);
     UavBarrier(gBuildList.Get(), gTlas.Get());
     if (glassOwn)
@@ -1358,7 +1506,7 @@ static void BuildScene()
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC gb = {};
         gb.Inputs = gGlassIn;
         gb.DestAccelerationStructureData = gGlassTlas->GetGPUVirtualAddress();
-        gb.ScratchAccelerationStructureData = glassScratch->GetGPUVirtualAddress();
+        gb.ScratchAccelerationStructureData = gGlassUpd->GetGPUVirtualAddress();
         gBuildList->BuildRaytracingAccelerationStructure(&gb, 0, nullptr);
         UavBarrier(gBuildList.Get(), gGlassTlas.Get());
     }
@@ -1366,7 +1514,6 @@ static void BuildScene()
     double tTlas = NowMs();
     size_t instBytes = id.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
     gInstBuf.Reset();   // (in gInstDef now)
-    tscratch.Reset();   // (the top level's build scratch: done with)
     if (vramRead) VramNow(vTlas, vIgnB, vIgnS);
 
     gStats[0] = (float)n;
@@ -1382,7 +1529,8 @@ static void BuildScene()
     Name(gPos.Get(), L"TraceSix positions");
     Name(gIdx.Get(), L"TraceSix indices");
     Name(gTlas.Get(), L"TraceSix top level");
-    Name(gGlassTlas.Get(), L"TraceSix glass top level");
+    Name(gTlasAlt.Get(), L"TraceSix top level, the other");
+    if (gGlassTlas) { Name(gGlassTlas.Get(), L"TraceSix glass top level"); Name(gGlassAlt.Get(), L"TraceSix glass top level, the other"); }
     Name(gInstBuf.Get(), L"TraceSix instances");
     Name(gGeoBuf.Get(), L"TraceSix geometry rows");
     Name(gUV.Get(), L"TraceSix texture coordinates");
@@ -1427,6 +1575,22 @@ static DXGI_FORMAT Typed(DXGI_FORMAT f)
     }
 }
 
+// Is this Unity texture another one than the shared one's? Its address alone does not tell: a freed texture's address goes to
+// the next one made, which may have another size (a scope picture whose size changes while aiming). Taken for the old one, its
+// shared copy would be replaced under a running trace and the descriptors left naming the freed one.
+static int gSameAddress = 0;
+static bool OtherTexture(const SharedTex& st, void* unityPtr)
+{
+    if (st.unity != unityPtr) return true;
+    if (!unityPtr || !st.tex11) return false;
+    D3D11_TEXTURE2D_DESC d = {};
+    ((ID3D11Texture2D*)unityPtr)->GetDesc(&d);
+    if (st.w == d.Width && st.h == d.Height && st.fmt == Typed(d.Format)) return false;
+    if (gSameAddress++ == 0 || gVerbose)
+        Log("[TraceSixRT] A new %ux%u texture came at the address of a freed %ux%u one (%d so far): shared anew.", d.Width, d.Height, st.w, st.h, gSameAddress);
+    return true;
+}
+
 // A D3D12 texture shared into D3D11, the size and format of a Unity texture (the FSR4 bridge's EnsureSharedTex:
 // which resource flags D3D11 accepts on a shared texture differs by format and driver - tried in turn).
 static bool EnsureShared(SharedTex& st, void* unityPtr, bool uav, const char* label)
@@ -1434,7 +1598,7 @@ static bool EnsureShared(SharedTex& st, void* unityPtr, bool uav, const char* la
     ID3D11Texture2D* unity = (ID3D11Texture2D*)unityPtr;
     D3D11_TEXTURE2D_DESC ud = {};
     unity->GetDesc(&ud);
-    if (st.tex11 && st.unity == unityPtr && st.w == ud.Width && st.h == ud.Height) return true;
+    if (st.tex11 && st.unity == unityPtr && st.w == ud.Width && st.h == ud.Height && st.fmt == Typed(ud.Format)) return true;
     st = SharedTex{};
     DXGI_FORMAT f = Typed(ud.Format);
     D3D12_HEAP_PROPERTIES hp = {};
@@ -1552,6 +1716,7 @@ static ComPtr<ID3D12RootSignature> gRoot;
 static ComPtr<ID3D12PipelineState> gPso;
 static ComPtr<ID3D12PipelineState> gPsoAo;   // CSAo, on the same root signature (null: it failed to build - no AO)
 static ComPtr<ID3D12PipelineState> gPsoRefl; // CSRefl, the same (null: no reflection rays)
+static ComPtr<ID3D12PipelineState> gPsoCells; // CSCells, the same (null: the light cells march the voxels)
 static ComPtr<ID3D12PipelineState> gPsoSun;  // CSSun, the same (null: no sun shadows)
 static ComPtr<ID3D12PipelineState> gPsoSunMap;  // CSSunMap, the fog's sun shadow map (null: none)
 static ComPtr<ID3D12DescriptorHeap> gHeap;
@@ -1652,7 +1817,7 @@ static void DropTextures()
 
 static void DropPipeline()
 {
-    gRoot.Reset(); gPso.Reset(); gPsoAo.Reset(); gPsoRefl.Reset(); gPsoSun.Reset(); gPsoSunMap.Reset(); gHeap.Reset(); gList.Reset(); gListSun.Reset(); gQueries.Reset(); gQueryRead.Reset();
+    gRoot.Reset(); gPso.Reset(); gPsoAo.Reset(); gPsoRefl.Reset(); gPsoCells.Reset(); gPsoSun.Reset(); gPsoSunMap.Reset(); gHeap.Reset(); gList.Reset(); gListSun.Reset(); gQueries.Reset(); gQueryRead.Reset();
     for (int i = 0; i < kRing; i++) { gAlloc[i].Reset(); gAllocSun[i].Reset(); gLampBuf[i].Reset(); gAllocUsed[i] = false; gAllocFence[i] = 0; }
     for (int x = 0; x < kExtraSets; x++)
     {
@@ -1741,6 +1906,9 @@ static bool EnsurePipeline()
     pd.CS = { g_GISixRTRefl, sizeof(g_GISixRTRefl) };
     hr = g12->CreateComputePipelineState(&pd, IID_PPV_ARGS(&gPsoRefl));
     if (FAILED(hr)) { Log("[TraceSixRT] reflection pipeline failed (0x%08lX): no ray-traced reflections", (unsigned long)hr); gPsoRefl.Reset(); }
+    pd.CS = { g_GISixRTCells, sizeof(g_GISixRTCells) };
+    hr = g12->CreateComputePipelineState(&pd, IID_PPV_ARGS(&gPsoCells));
+    if (FAILED(hr)) { Log("[TraceSixRT] light cells pipeline failed (0x%08lX): the light cells march the voxels", (unsigned long)hr); gPsoCells.Reset(); }
     pd.CS = { g_GISixRTSun, sizeof(g_GISixRTSun) };
     hr = g12->CreateComputePipelineState(&pd, IID_PPV_ARGS(&gPsoSun));
     if (FAILED(hr)) { Log("[TraceSixRT] sun shadow pipeline failed (0x%08lX): no ray-traced sun shadows", (unsigned long)hr); gPsoSun.Reset(); }
@@ -2514,6 +2682,7 @@ static void DynBuild(ID3D12GraphicsCommandList4* L, DynWork& w)
             if (it == gDynMeshes.end() || it->second.state != 2 || !it->second.rigid || !it->second.blas || (int)inst.size() >= kDynMaxInst) continue;
             const DynMesh& m = it->second;
             if (rowCount() + m.valid.size() + 1 >= (size_t)kDynMaxRows) continue;
+            if (!Placeable(&w.floats[fAt])) { gShapesOut++; continue; }
             size_t rowStart = rowCount();
             UINT64 isz = m.index32 ? 4 : 2;
             for (int s : m.valid)
@@ -2606,6 +2775,7 @@ static void DynBuild(ID3D12GraphicsCommandList4* L, DynWork& w)
     }
 
     //--- the copies
+    Mark(L, "characters: copies", (int)w.copies.size());
     std::vector<D3D12_RESOURCE_BARRIER> b;
     auto tr = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES z) { D3D12_RESOURCE_BARRIER x; Transition(r, a, z, x); b.push_back(x); };
     auto flush = [&]() { if (!b.empty()) { L->ResourceBarrier((UINT)b.size(), b.data()); b.clear(); } };
@@ -2684,6 +2854,7 @@ static void DynBuild(ID3D12GraphicsCommandList4* L, DynWork& w)
     //--- the bottom levels, then the top level
     D3D12_RESOURCE_BARRIER all = {};
     all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;   // (no resource: every UAV access - the builds before the next step)
+    if (!rigid.empty()) Mark(L, "characters: new parts' bottom levels", (int)rigid.size());
     for (RigidBuild& rb : rigid)
     {
         if (rb.geos.empty()) continue;
@@ -2692,6 +2863,7 @@ static void DynBuild(ID3D12GraphicsCommandList4* L, DynWork& w)
         m.state = 2;
     }
     for (int id : w.newRigid) { auto it = gDynMeshes.find(id); if (it != gDynMeshes.end() && it->second.state == 1) it->second.state = -1; }   // (no BLAS: not traced)
+    if (!chars.empty()) Mark(L, "characters: their bottom levels", (int)chars.size());
     for (CharBuild& cb : chars)
     {
         D3D12_GPU_VIRTUAL_ADDRESS at = gDynCharBlas->GetGPUVirtualAddress() + cb.at;
@@ -2700,6 +2872,7 @@ static void DynBuild(ID3D12GraphicsCommandList4* L, DynWork& w)
     }
     if (!w.rebuild || inst.empty()) return;
     memcpy(upMem + kDynUpInst, inst.data(), inst.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+    Mark(L, "characters: top level (placed)", (int)inst.size());
     L->ResourceBarrier(1, &all);
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC td = {};
     td.Inputs = ti;
@@ -2801,8 +2974,7 @@ static bool WindStep(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineStat
     }
     std::vector<int> active;
     std::vector<std::vector<D3D12_RAYTRACING_GEOMETRY_DESC>> geo(kWindSlots);
-    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags =
-        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
     const D3D12_GPU_VIRTUAL_ADDRESS posVA = gPos->GetGPUVirtualAddress();
     for (int s = 0; s < kWindSlots; s++)
     {
@@ -2834,22 +3006,22 @@ static bool WindStep(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineStat
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO pre = {};
             g12->GetRaytracingAccelerationStructurePrebuildInfo(&in, &pre);
             UINT64 need = (pre.ResultDataMaxSizeInBytes + 255) & ~255ull;
-            UINT64 sneed = pre.ScratchDataSizeInBytes > pre.UpdateScratchDataSizeInBytes ? pre.ScratchDataSizeInBytes : pre.UpdateScratchDataSizeInBytes;
-            sneed = (sneed + 255) & ~255ull;
-            if (!w.blas || w.blasCap < need)
-            {
-                DynRetire(w.blas);
-                w.blas = MakeBuffer(need, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-                w.blasCap = w.blas ? need : 0;
-                if (w.blas) Name(w.blas.Get(), L"TraceSix tree wind slot bottom level");
-            }
+            UINT64 sneed = (pre.ScratchDataSizeInBytes + 255) & ~255ull;
+            for (int j = 0; j < 2; j++)
+                if (!w.blas[j] || w.blasCap[j] < need)
+                {
+                    DynRetire(w.blas[j]);
+                    w.blas[j] = MakeBuffer(need, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                    w.blasCap[j] = w.blas[j] ? need : 0;
+                    if (w.blas[j]) Name(w.blas[j].Get(), L"TraceSix tree wind slot bottom level");
+                }
             if (!w.scratch || w.scratchCap < sneed)
             {
                 DynRetire(w.scratch);
                 w.scratch = MakeBuffer(sneed, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 w.scratchCap = w.scratch ? sneed : 0;
             }
-            if (!w.blas || !w.scratch) { release(w); continue; }
+            if (!w.blas[0] || !w.blas[1] || !w.scratch) { release(w); continue; }
         }
         active.push_back(s);
     }
@@ -2857,6 +3029,7 @@ static bool WindStep(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineStat
     int nb = 0;
     if (!active.empty())
     {
+        Mark(L, "trees bent by the wind", (int)active.size());
         for (int s : active) Transition(gWindSlot[s].pos.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, bb[nb++]);
         L->ResourceBarrier(nb, bb);
         L->SetPipelineState(gPsoWind.Get());
@@ -2879,6 +3052,9 @@ static bool WindStep(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineStat
         bb[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;   // (any: the traces before read the slots' bottom levels)
         nb++;
         L->ResourceBarrier(nb, bb);
+        int fresh = 0;
+        for (int s : active) if (!gWindSlot[s].built) fresh++;
+        Mark(L, "the bent trees' bottom levels (new ones)", fresh);
         for (int s : active)
         {
             WindSlot& w = gWindSlot[s];
@@ -2888,20 +3064,12 @@ static bool WindStep(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineStat
             d.Inputs.NumDescs = (UINT)geo[s].size();
             d.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             d.Inputs.pGeometryDescs = geo[s].data();
-            d.DestAccelerationStructureData = w.blas->GetGPUVirtualAddress();
+            w.cur ^= 1;
+            d.DestAccelerationStructureData = w.blas[w.cur]->GetGPUVirtualAddress();
             d.ScratchAccelerationStructureData = w.scratch->GetGPUVirtualAddress();
-            if (w.built)
-            {
-                d.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-                d.SourceAccelerationStructureData = d.DestAccelerationStructureData;
-            }
             L->BuildRaytracingAccelerationStructure(&d, 0, nullptr);
-            if (!w.built)
-            {
-                w.built = true;
-                blasOf[slotOf(w.inst)] = w.blas->GetGPUVirtualAddress();
-                gWindBuilds++;
-            }
+            blasOf[slotOf(w.inst)] = d.DestAccelerationStructureData;
+            if (!w.built) { w.built = true; gWindBuilds++; }
         }
         D3D12_RESOURCE_BARRIER u = {};
         u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;   // (the bottom levels before the top level's refresh)
@@ -2933,7 +3101,7 @@ static bool WindStep(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineStat
     {
         gWindLogged = true;
         UINT64 bytes = 0;
-        for (const auto& w : gWindSlot) bytes += w.posCap + w.blasCap + w.scratchCap;
+        for (const auto& w : gWindSlot) bytes += w.posCap + w.blasCap[0] + w.blasCap[1] + w.scratchCap;
         Log("[TraceSixRT] Tree wind: %d tree(s) near you bent by the game's wind in the rays (their slots: %.1f MB).", (int)active.size(), bytes / 1048576.0);
     }
     return !active.empty() || k > 0;
@@ -2961,13 +3129,13 @@ static void RefreshGlass(ID3D12GraphicsCommandList4* L, int ring, const std::vec
     L->ResourceBarrier(1, &ib);
     for (const auto& mv : moved)
         L->CopyBufferRegion(gGlassDef.Get(), (UINT64)mv.first * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), gInstUp[ring].Get(), 48 * (UINT64)mv.second, 48);
+    Mark(L, "the glass's top level built again (moved)", (int)moved.size());
     Transition(gGlassDef.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ib);
     L->ResourceBarrier(1, &ib);
-    UavBarrier(L, gGlassTlas.Get());   // (the traces before it read it)
+    UavBarrier(L, nullptr);   // (older traces read the spare one, the last build its scratch)
+    std::swap(gGlassTlas, gGlassAlt);
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC gb = {};
     gb.Inputs = gGlassIn;
-    gb.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-    gb.SourceAccelerationStructureData = gGlassTlas->GetGPUVirtualAddress();
     gb.DestAccelerationStructureData = gGlassTlas->GetGPUVirtualAddress();
     gb.ScratchAccelerationStructureData = gGlassUpd->GetGPUVirtualAddress();
     L->BuildRaytracingAccelerationStructure(&gb, 0, nullptr);
@@ -2975,7 +3143,7 @@ static void RefreshGlass(ID3D12GraphicsCommandList4* L, int ring, const std::vec
 }
 
 // Their transforms into the instance buffer (on the GPU, from ring slot `ring`'s upload buffer, free again by then), the trees'
-// wind (WindStep), then the top level refreshed in place - the triangles stay, only where they are placed changes.
+// wind (WindStep), then the top level built again - the triangles stay, only where they are placed changes.
 static void RefreshTop(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineState* pso, const std::vector<std::pair<int, std::array<float, 12>>>& moved)
 {
     bool refresh = WindStep(L, ring, pso);   // the trees' wind: their slots' bottom levels first
@@ -2995,7 +3163,8 @@ static void RefreshTop(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineSt
             {
                 int slot2 = mv.first >= 0 && mv.first < (int)gInstSlot.size() ? gInstSlot[mv.first] : -1;
                 if (slot2 < 0) continue;
-                memcpy(up + 48 * k, mv.second.data(), 48);
+                if (Placeable(mv.second.data())) memcpy(up + 48 * k, mv.second.data(), 48);
+                else { memcpy(up + 48 * k, kAwayPlace, 48); gShapesOut++; }   // (shrunk to nothing or broken: out of reach)
                 L->CopyBufferRegion(gInstDef.Get(), (UINT64)slot2 * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), gInstUp[ring].Get(), 48 * (UINT64)k, 48);
                 auto gl = gGlassSlot.find(slot2);
                 if (gl != gGlassSlot.end()) glassMoved.emplace_back(gl->second, k);
@@ -3010,16 +3179,16 @@ static void RefreshTop(ID3D12GraphicsCommandList4* L, int ring, ID3D12PipelineSt
     }
     if (refresh)
     {
-        UavBarrier(L, gTlas.Get());   // (the traces before it read it)
+        Mark(L, "the map's top level built again (moved)", (int)moved.size());
+        UavBarrier(L, nullptr);   // (older traces read the spare one, the last build its scratch)
+        std::swap(gTlas, gTlasAlt);
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC ub = {};
         ub.Inputs = gTlasIn;
-        ub.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
-        ub.SourceAccelerationStructureData = gTlas->GetGPUVirtualAddress();
         ub.DestAccelerationStructureData = gTlas->GetGPUVirtualAddress();
         ub.ScratchAccelerationStructureData = gTlasUpd->GetGPUVirtualAddress();
         L->BuildRaytracingAccelerationStructure(&ub, 0, nullptr);
         UavBarrier(L, gTlas.Get());
-        if (gRefreshes++ == 0) Log("[TraceSixRT] A door moved: the top level is refreshed in place on the frames something in it moves (%d instance(s) this time).", (int)moved.size());
+        if (gRefreshes++ == 0) Log("[TraceSixRT] Something moved: the top level is built again on the frames something in it moves (%d instance(s) this time).", (int)moved.size());
         gStats[16] = (float)gRefreshes;
     }
 }
@@ -3049,9 +3218,10 @@ static void Issue(int slot)
     bool refl = f.reflO && f.reflD && f.reflOut[0] && f.reflOut[1] && f.reflOut[2] && f.reflOut[3] && gPsoRefl && !gReflFailed;
     void* rO = refl ? f.reflO : nullptr;
     void* rD = refl ? f.reflD : nullptr;
-    bool fresh = !gRayOTex.tex11 || gRayOTex.unity != f.rayO || gRayDTex.unity != f.rayD || gOpenUnity != f.open || gRayVUnity != f.rayV
-                 || gAoOTex.unity != aoO || gAoNTex.unity != aoN || gAoTex.unity != aoT || gReflOTex.unity != rO || gReflDTex.unity != rD;
-    for (int i = 0; i < kReflOut; i++) fresh = fresh || gReflOutTex[i].unity != (refl ? f.reflOut[i] : nullptr);
+    bool fresh = !gRayOTex.tex11 || OtherTexture(gRayOTex, f.rayO) || OtherTexture(gRayDTex, f.rayD) || gOpenUnity != f.open || gRayVUnity != f.rayV
+                 || OtherTexture(gOpenTex, f.open) || OtherTexture(gRayVTex, f.rayV)
+                 || OtherTexture(gAoOTex, aoO) || OtherTexture(gAoNTex, aoN) || OtherTexture(gAoTex, aoT) || OtherTexture(gReflOTex, rO) || OtherTexture(gReflDTex, rD);
+    for (int i = 0; i < kReflOut; i++) fresh = fresh || OtherTexture(gReflOutTex[i], refl ? f.reflOut[i] : nullptr);
     // the light rays' hit colours out; the sun's shadow (c[29]: its switch)
     // c[29] + 128: no light rays this frame (RT Global Illumination off) - CSMain not run, its textures left alone;
     // the sun's, the lamps', the AO's, the reflections' and the riders' rays as usual
@@ -3068,8 +3238,9 @@ static void Issue(int slot)
     // the sun rays' glass colour: c[29]'s bit 4, out of CSSun
     bool tint = sun && f.sunTint && (((int)(f.c[29] + 0.5f)) & 4) && !gTintFailed;
     void* tT = tint ? f.sunTint : nullptr;
-    fresh = fresh || gAlbTex.unity != aT || gSunOTex.unity != sO || gSunOutTex.unity != sT || gLampOTex.unity != lO || gSunTintTex.unity != tT || gDescDirty;
-    for (int i = 0; i < kOut; i++) fresh = fresh || gOutTex[i].unity != f.out[i];
+    fresh = fresh || OtherTexture(gAlbTex, aT) || OtherTexture(gSunOTex, sO) || OtherTexture(gSunOutTex, sT) || OtherTexture(gLampOTex, lO)
+            || OtherTexture(gSunTintTex, tT) || gDescDirty;
+    for (int i = 0; i < kOut; i++) fresh = fresh || OtherTexture(gOutTex[i], f.out[i]);
     // (new textures replace old ones a trace may still be using - and the descriptors it reads: wait it out)
     if (fresh && gFrameNo > 0)
     {
@@ -3302,7 +3473,7 @@ static void Issue(int slot)
         }
     }
     // Doors that moved: their transforms into the instance buffer (once the last refresh, which read it, is done),
-    // then the top level refreshed in place - the triangles stay, only where they are placed changes. On the first
+    // then the top level built again - the triangles stay, only where they are placed changes. On the first
     // command list of the frame (the sun's, when it runs).
     std::vector<std::pair<int, std::array<float, 12>>> moved;
     TakeMoved(moved);
@@ -3346,6 +3517,7 @@ static void Issue(int slot)
     {
         gAllocSun[ring]->Reset();
         gListSun->Reset(gAllocSun[ring].Get(), gPsoSun.Get());
+        MarkBegin(gListSun.Get(), "sun and lamp shadows");
         refreshDoors(gListSun.Get(), gPsoSun.Get());
         DynBuild(gListSun.Get(), dyn);
         nb = 0;
@@ -3356,6 +3528,7 @@ static void Issue(int slot)
         atlasRead(b, nb, true);
         gListSun->ResourceBarrier(nb, b);
         bindAll(gListSun.Get());
+        Mark(gListSun.Get(), "the sun's and lamps' shadow rays", sunBits);
         gListSun->EndQuery(gQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 6 * ring + 4);
         gListSun->Dispatch((gSunOutTex.w + 7) / 8, (gSunOutTex.h + 7) / 8, 1);
         gListSun->EndQuery(gQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 6 * ring + 5);
@@ -3367,17 +3540,20 @@ static void Issue(int slot)
         if (tint) Transition(gSunTintTex.res12.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, b[nb++]);
         atlasRead(b, nb, false);
         gListSun->ResourceBarrier(nb, b);
+        MarkEnd(gListSun.Get());
         gListSun->Close();
         ID3D12CommandList* ls[] = { gListSun.Get() };
         gCompute->ExecuteCommandLists(1, ls);
         sunDone = ++gFenceValue;
         Signal12(sunDone);
+        MarkSent(sunDone);
     }
     gSunRan[ring] = sun;
 
     // 2. The light rays, the AO, the reflection rays.
     gAlloc[ring]->Reset();
     gList->Reset(gAlloc[ring].Get(), gPso.Get());
+    MarkBegin(gList.Get(), "light rays and reflections");
     if (!sun) { refreshDoors(gList.Get(), gPso.Get()); DynBuild(gList.Get(), dyn); }
     nb = 0;
     Transition(gRayOTex.res12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, b[nb++]);
@@ -3404,11 +3580,13 @@ static void Issue(int slot)
     gList->EndQuery(gQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 6 * ring);
     // ("Half-Rate Tracing", c[18]: the traced pixels of this frame's checkerboard only - half the threads, all busy)
     UINT gx = f.c[18] > 0.5f ? (gOutTex[0].w + 1) / 2 : gOutTex[0].w;
+    if (light) Mark(gList.Get(), "the light rays");
     if (light) gList->Dispatch((gx + 7) / 8, (gOutTex[0].h + 7) / 8, 1);
     gList->EndQuery(gQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 6 * ring + 1);
     // the AO: a pipeline on the same root signature, so the bindings above stay
     if (ao)
     {
+        Mark(gList.Get(), "the ambient occlusion's rays");
         gList->SetPipelineState(gPsoAo.Get());
         gList->Dispatch((gAoTex.w + 7) / 8, (gAoTex.h + 7) / 8, 1);
     }
@@ -3417,6 +3595,7 @@ static void Issue(int slot)
     // SSRSix's reflection rays: the same again, on CSRefl
     if (refl)
     {
+        Mark(gList.Get(), "the reflections' rays");
         gList->SetPipelineState(gPsoRefl.Get());
         gList->Dispatch((gReflOutTex[0].w + 7) / 8, (gReflOutTex[0].h + 7) / 8, 1);
     }
@@ -3444,12 +3623,15 @@ static void Issue(int slot)
     }
     atlasRead(b, nb, false);
     gList->ResourceBarrier(nb, b);
+    Mark(gList.Get(), "the end");
+    MarkEnd(gList.Get());
     gList->Close();
     ID3D12CommandList* l[] = { gList.Get() };
     gCompute->ExecuteCommandLists(1, l);
     for (int x = 0; x < kExtraSets; x++) if (rides[x]) rideRing[x] = ExtraRun(x, rideGo[x]);   // (after ours, on its signal)
     UINT64 done = ++gFenceValue;
     Signal12(done);
+    MarkSent(done);
     for (int x = 0; x < kExtraSets; x++)
         if (rides[x]) { ExtraDone(x, slot, rideRing[x], done, rideGo[x]); gX[x].rode[slot] = true; }
     gAllocFence[ring] = done;
@@ -3552,7 +3734,7 @@ static bool ExtraPrepare(int x, int slot, ExtraGo& g)
     if (light && !f.out[4]) return false;
     if (!EnsureDevices((ID3D11Resource*)f.out[0]) || !gSceneReady) return false;
     if (!EnsurePipeline()) { gStatus = RT_BUILD_FAILED; gSceneReady = 0; return false; }
-    ID3D12PipelineState* pso = light ? gPso.Get() : refl ? gPsoRefl.Get() : map ? gPsoSunMap.Get() : gPsoSun.Get();
+    ID3D12PipelineState* pso = light ? gPso.Get() : x == kXCells ? gPsoCells.Get() : refl ? gPsoRefl.Get() : map ? gPsoSunMap.Get() : gPsoSun.Get();
     if (!pso || (refl ? gReflFailed : !light && gSunFailed)) return false;
     if (!EnsureExtraList(x)) { Log("[TraceSixRT] a command list could not be made: no ray-traced %s this session", kXName[x]); X.failed = true; return false; }
     // the outputs in use: a sun set's shadow and (bit 4 of c[29]) glass colour; a reflection set's four; the light set's five
@@ -3561,9 +3743,9 @@ static bool ExtraPrepare(int x, int slot, ExtraGo& g)
     if (refl) { want[1] = f.out[1]; want[2] = f.out[2]; want[3] = f.out[3]; }
     else if (light) { for (int i = 1; i < kOut; i++) want[i] = f.out[i]; want[kOut] = X.albFailed ? nullptr : f.out[kOut]; }
     else if (!map && f.out[1] && (((int)(f.c[29] + 0.5f)) & 4) && !gTintFailed) want[1] = f.out[1];
-    bool fresh = (map ? !X.out[0].tex11 : (f.o && !X.o.tex11)) || X.o.unity != f.o || ((refl || light) && X.d.unity != f.d) || X.atlasGen != gAtlasGen
-                 || X.lamp.unity != (lamp && !light ? f.lampO : nullptr) || X.v.unity != f.v || X.open.unity != f.open;
-    for (int i = 0; i < kXOut; i++) fresh = fresh || X.out[i].unity != want[i];
+    bool fresh = (map ? !X.out[0].tex11 : (f.o && !X.o.tex11)) || OtherTexture(X.o, f.o) || ((refl || light) && OtherTexture(X.d, f.d)) || X.atlasGen != gAtlasGen
+                 || OtherTexture(X.lamp, lamp && !light ? f.lampO : nullptr) || OtherTexture(X.v, f.v) || OtherTexture(X.open, f.open);
+    for (int i = 0; i < kXOut; i++) fresh = fresh || OtherTexture(X.out[i], want[i]);
     // (new textures or atlases: the set's last list, which read the table, is waited out before it is rewritten)
     if (fresh && (X.no > 0 || gFrameNo > 0))
     {
@@ -3698,6 +3880,7 @@ static int ExtraRun(int x, const ExtraGo& g)
     ID3D12GraphicsCommandList4* L = X.list.Get();
     X.alloc[ring]->Reset();
     L->Reset(X.alloc[ring].Get(), pso);
+    MarkBegin(L, kXName[x]);
     // the light cells' rays with no main trace since their last run (VR without Ray Tracing In VR): the doors and the
     // trees' wind into the top level here (upload buffers kRing + ring: this set's ring slot, waited out in ExtraPrepare)
     if (x == kXCells)
@@ -3738,6 +3921,7 @@ static int ExtraRun(int x, const ExtraGo& g)
     L->SetComputeRootShaderResourceView(9, (gCol ? gCol : gPos)->GetGPUVirtualAddress());
     BindDynamic(L);
     BindGlass(L);
+    Mark(L, "its rays");
     L->EndQuery(X.queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * ring);
     // (the light set with "Half-Rate Tracing", c[18]: this frame's half of the checkerboard, as the main trace)
     UINT gx = light && c[18] > 0.5f ? (X.out[0].w + 1) / 2 : X.out[0].w;
@@ -3754,6 +3938,7 @@ static int ExtraRun(int x, const ExtraGo& g)
     if (gAtlasTex.res12) Transition(gAtlasTex.res12.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON, b[nb++]);
     if (gAtlasLowTex.res12) Transition(gAtlasLowTex.res12.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON, b[nb++]);
     L->ResourceBarrier(nb, b);
+    MarkEnd(L);
     L->Close();
     ID3D12CommandList* ls[] = { L };
     gCompute->ExecuteCommandLists(1, ls);
@@ -3788,6 +3973,7 @@ static void ExtraIssue(int x, int slot)
     int ring = ExtraRun(x, g);
     UINT64 done = ++gFenceValue;
     Signal12(done);
+    MarkSent(done);
     ExtraDone(x, slot, ring, done, g);
     gUncollected = done;
 }
@@ -3880,6 +4066,14 @@ static void ProbeShareBuffer()
         res += why;
     }
     Log("[TraceSixRT] Buffer sharing: %s", res.c_str());
+}
+
+static void SceneReport()
+{
+    int slots = 0;
+    for (const WindSlot& w : gWindSlot) if (w.inst >= 0) slots++;
+    ReportLine("[TraceSixRT] Scene: %d placed, %d refreshes of its top level, %d bent tree(s), %d character mesh(es) held, %llu traces sent; broken shapes kept out: %d placed, %d corner(s), %d part(s).",
+               (int)gStats[2], gRefreshes, slots, (int)gDynMeshes.size(), (unsigned long long)gFrameNo, gShapesOut.load(), gCornersMended, gPartsOut);
 }
 
 //--- exports ------------------------------------------------------------------------------------------
