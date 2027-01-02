@@ -17,6 +17,7 @@
     <Reference Include="..\libs\Assembly-CSharp.dll" Private="false" />
     <Reference Include="..\libs\Comfort.dll" Private="false" />
     <Reference Include="..\libs\Comfort.Unity.dll" Private="false" />
+    <Reference Include="..\libs\Sirenix.Serialization.dll" Private="false" />
     <Reference Include="..\libs\UnityEngine.dll" Private="false" />
     <Reference Include="..\libs\UnityEngine.CoreModule.dll" Private="false" />
     <Reference Include="..\libs\UnityEngine.TerrainModule.dll" Private="false" />

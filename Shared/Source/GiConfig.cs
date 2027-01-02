@@ -25,44 +25,53 @@ namespace TraceSix.Source
     // Debug "Show Lookup Path" (TraceSixProbes GRIDS, _GiPathView)
     public enum LookupPathMode { Off, Rule, WayOut, Ceiling, Floor, OwnLight, Thin }
     public enum SmoothingTestMode { Normal, NoBlur, NoDetail, NoTurn, StrictSurface }
-    // "Object Reflections" (GiObjectLight): the fixed picture loot, bodies, hands and guns reflect
+    // GiObjectLight, the fixed picture loot, bodies, hands and guns reflect: Game = as the game draws it, FollowTheLight = as bright as the light
+    // where they are, Remove = taken off (ReflectSix reflects instead), Auto = Remove where ReflectSix draws its reflections, else FollowTheLight
     public enum ObjectReflectionsMode { Auto, Game, FollowTheLight, Remove }
 
     internal static class GiConfig
     {
         // General
+        public static ConfigEntry<string> Preset;        // GiPresets
         public static ConfigEntry<bool> Enabled;
         public static ConfigEntry<KeyboardShortcut> ToggleKey;
         public static ConfigEntry<float> Strength;
         public static ConfigEntry<float> AreaFills;      // GiAreaFills
+        public static ConfigEntry<float> PaintedShadows; // GiPaintedShadows
         public static ConfigEntry<bool> SkyFromCloudSix;
         public static ConfigEntry<int> Reach, Height, Layers, Steady;
-        public static ConfigEntry<bool> Smooth, Between, Lamps, Moving, Scopes, VrSupport, ShareEyes, Glow, CellVis;
+        public static ConfigEntry<bool> Smooth, Between, Lamps, Moving, Scopes, VrSupport, Glow, CellVis;
         // GiProbes: a light volume update over two frames (its rays, then the rest); false = the whole update every frame
         public static readonly FixedSetting<bool> SplitRedo = new FixedSetting<bool>(true);
         public static readonly FixedSetting<bool> LensMask = new FixedSetting<bool>(true);   // GiCamera: _GiLensMask; false = the pixels the lens never shows lit too
         public static readonly FixedSetting<bool> OpenHoles = new FixedSetting<bool>(true);
         public static ConfigEntry<bool> Strings;         // GiStrings
         public static ConfigEntry<float> StringsStrength;
-        public static ConfigEntry<bool> ObjAmbientOff;   // GiObjectLight
-        public static ConfigEntry<ObjectReflectionsMode> ObjRefl;
+        public static ConfigEntry<float> ObjShine;       // GiObjectLight
         public static ConfigEntry<float> ClothLight;     // GiCloth
-        public static ConfigEntry<bool> NetLight;        // _GiNetBlend (GISixProbes NetBusy)
         public static ConfigEntry<bool> FineAo;          // VoxelScene's AO copy + GISixFineAo.cginc
         public static ConfigEntry<float> FineAoStrength;
         public static ConfigEntry<bool> GameGlassTint;   // GiGameGlass
         public static ConfigEntry<bool> RtGameGlassRefl;   // GiRtGameGlassRefl
         public static ConfigEntry<int> RtGameGlassStep;
-        public static ConfigEntry<bool> RtGameGlassBehind;
         public static ConfigEntry<bool> RtGlassDenoise;
         public static ConfigEntry<bool> RtReflSmooth;
         public static ConfigEntry<string> SkipMaps;
-        // General, advanced
+        // General: the light cells
         public static readonly FixedSetting<bool> Fills = new FixedSetting<bool>(true);
         public static ConfigEntry<int> CellRays, RayBudget;
         public static ConfigEntry<bool> CellNoise;       // GiProbes: _GiCellNoise
         public static ConfigEntry<bool> SealFar;         // GiCamera: _GiSealFar (GISixProbes Underground, IndirectLight)
         public static readonly FixedSetting<float> GlowGap = new FixedSetting<float>(1f);
+        // Always on, out of the menu
+        public static readonly FixedSetting<float> GlowInTheDark = new FixedSetting<float>(0f);          // GiGlow: how much of the game's own glow is kept
+        public static readonly FixedSetting<bool> ShareEyes = new FixedSetting<bool>(true);              // GiCamera: the right eye takes the left eye's light
+        public static readonly FixedSetting<bool> ObjAmbientOff = new FixedSetting<bool>(true);          // GiObjectLight
+        public static readonly FixedSetting<ObjectReflectionsMode> ObjRefl = new FixedSetting<ObjectReflectionsMode>(ObjectReflectionsMode.Auto);
+        public static readonly FixedSetting<bool> NetLight = new FixedSetting<bool>(true);               // _GiNetBlend (GISixProbes NetBusy)
+        public static readonly FixedSetting<bool> RtShapes = new FixedSetting<bool>(true);               // GiLampShapes
+        public static readonly FixedSetting<bool> RtLoot = new FixedSetting<bool>(true);                 // GiRtDynamic
+        public static readonly FixedSetting<bool> RtGameGlassBehind = new FixedSetting<bool>(true);      // GiRtGameGlassRefl
         // Glass
         public static ConfigEntry<bool> GlassSeeThrough;
         public static ConfigEntry<float> GlassAlpha, GlassTint, GlassFrost;
@@ -81,13 +90,13 @@ namespace TraceSix.Source
         public static ConfigEntry<RtViewMode> RtView;
         public static ConfigEntry<bool> RtSurfaceNow, RtCharNow;
         // Ray Tracing (GiRt). RtTest = "Ray Tracing", RtApply = "RT Global Illumination"
-        public static ConfigEntry<bool> RtTest, RtApply, RtBounce, RtTextures, RtCells, RtSunShadows, RtDirectLamps, RtSunScopes, RtLampScopes, RtLightScopes, RtGlassSun, RtSteadyEdges, RtMovePixels, RtLoot, RtChars, RtSway;
+        public static ConfigEntry<bool> RtTest, RtApply, RtBounce, RtTextures, RtCells, RtSunShadows, RtDirectLamps, RtPanels, RtSunScopes, RtLampScopes, RtLightScopes, RtGlassSun, RtSteadyEdges, RtMovePixels, RtChars, RtSway;
         // The ray-traced light on the VR camera and its stereo blend: out of the menu (VR keeps the voxel light), the code kept
         public static readonly FixedSetting<bool> RtVr = new FixedSetting<bool>(false), RtStereo = new FixedSetting<bool>(true);
         public static ConfigEntry<RtAoMode> RtAo;
         public static ConfigEntry<RtShadowRaysMode> RtShadowRays;
         public static ConfigEntry<int> RtRays, RtStep, RtScopeStep;
-        // Ray Tracing, advanced
+        // Ray Tracing: the rays, the denoiser, the shadows
         public static ConfigEntry<bool> RtHalf, RtReuse, RtGuide, RtDenoise, RtPreBlur, RtStabilize, RtInstantSwitch, RtSunSkipAway, RtShadowDn;
         public static readonly FixedSetting<bool> RtSpread = new FixedSetting<bool>(false);
         public static readonly FixedSetting<bool> RtRelax = new FixedSetting<bool>(false);
@@ -96,26 +105,26 @@ namespace TraceSix.Source
         public static ConfigEntry<float> RtLength, RtCover, RtSunLen, RtShadowKeep, RtReuseLimit, RtSunSoft, RtAoRadius, RtDynReach, RtTreeReach, RtLampSize, RtWindReach;
 
         // What the mod goes by: the settings, unless SixBench's detail run (GiTest) is overriding them.
-        public static bool On => Enabled.Value && !GiTest.Off;
+        public static bool On => Enabled.Value && !GiTest.Off && !GiHideout.Away;
         public static bool Smoothed => Smooth.Value;
         public static bool Quartered => Smoothed && !GiTest.PerPixel;   // (always on but for the bench's per-pixel row)
         public static bool Flashing => Quartered && Moving.Value && Lamps.Value;
 
         private static ConfigDescription Basic(string text, int order, AcceptableValueBase values = null) =>
-            new ConfigDescription(text, values, new ConfigurationManagerAttributes { Order = order });
+            new ConfigDescription(text, values, new ConfigurationManagerAttributes { Order = 1000 + order });   // above the advanced ones
         private static ConfigDescription Advanced(string text, int order, AcceptableValueBase values = null) =>
             new ConfigDescription(text, values, new ConfigurationManagerAttributes { IsAdvanced = true, Order = order });
         // A setting that is not in the menu: its value fixed in code (UnityExplorer can still change Value, for testing)
         public sealed class FixedSetting<T>
         {
-            public T Value;
+            public T Value { get; set; }
             public FixedSetting(T value) { Value = value; }
         }
         private static ConfigDescription Hidden(string text) =>
             new ConfigDescription(text, null, new ConfigurationManagerAttributes { Browsable = false });
 
         // The sections, numbered so the menu lists them in this order
-        private const string G = "1. General", L = "2. Glass", R = "3. Ray Tracing", W = "4. Voxel World", D = "5. Debug";
+        private const string G = "1. General", R = "2. Ray Tracing", L = "3. Glass", W = "4. Voxel World", D = "5. Debug";
 
         public static void Bind(ConfigFile cfg)
         {
@@ -138,104 +147,83 @@ namespace TraceSix.Source
             cfg.SaveOnConfigSet = false;
 
             //--- 1. General ----------------------------------------------------------------------------------
+            Preset = cfg.Bind(G, "Preset", GiPresets.VoxelGi, Basic(
+                "Sets all the ray tracing switches at once.\n"
+                + "Voxel GI: no ray tracing.\n"
+                + "Voxel RTGI: only Ray-Traced Light Cells.\n"
+                + "RTGI: only RT Global Illumination and its second bounce.\n"
+                + "Recommended RT: everything except RT Global Illumination.\n"
+                + "Full RT: everything.\n"
+                + "RT Medium: everything except sun shadows.\n"
+                + "RT Low: everything except sun shadows, lamp shadows and the second bounce.\n"
+                + "Custom: your own mix.", 102, new AcceptableValueList<string>(GiPresets.Names)));
             Enabled = cfg.Bind(G, "Enabled", true, Basic(
-                "Global illumination: sunlight, skylight and lamp light bounce off surfaces and light the world around "
-                + "them, in place of the game's flat ambient light. Off = the game's own lighting.", 101));
+                "Turns TraceSix on or off.", 101));
             ToggleKey = cfg.Bind(G, "Toggle Key", new KeyboardShortcut(UnityEngine.KeyCode.Insert), Basic(
-                "Switches Enabled off and on, to compare the picture with and without. Switched back on, the light fades "
-                + "in over about a second and a half.", 100));
+                "The key that turns TraceSix on and off while you play, to compare.", 100));
             Strength = cfg.Bind(G, "Strength", 1.2f, Basic(
-                "How bright the bounced light is. 1 = exactly what the game's own sun and sky give, which leaves shade and "
-                + "window-lit rooms darker than an eye would see them. Higher = rooms read more as they would to someone "
-                + "standing in them.", 99, new AcceptableValueRange<float>(0f, 3f)));
-            SkyFromCloudSix = cfg.Bind(G, "Sky Light From CloudSix", true, Basic(
+                "How bright the bounced light is.", 99, new AcceptableValueRange<float>(0f, 3f)));
+            SkyFromCloudSix = cfg.Bind(G, "Sky Light From CloudSix", true, Advanced(
                 "With CloudSix: the light from the sky comes from CloudSix's sky as you see it - its clouds, dusk and night - "
                 + "instead of the game's own ambient, which stays bright until the sun is well down and knows nothing of the "
                 + "clouds - at the brightness the sky is shown at. Needs CloudSix's SkyDome mode, custom sky and Publish Sky "
                 + "For Reflections; without them, or with this off, the game's ambient is used (its fake sun bounce taken out "
                 + "either way).", 98));
             Reach = cfg.Bind(G, "Detail Reach", 24, Basic(
-                "How far around you the finest (half-metre) light reaches, in metres. Beyond it coarser light takes over, "
-                + "which in large interiors can show as corners and walls brightening as you come up to them. 16 = closer in, "
-                + "with a sharper hand-over; the light updates cost about a third less and settle sooner.", 97,
-                new AcceptableValueList<int>(16, 24)));
+                "How far around you the light has its full detail, in metres. Lower = better fps.", 97, new AcceptableValueList<int>(16, 24)));
             Height = cfg.Bind(G, "Detail Height", 12, Basic(
-                "How far above and below you the finest (half-metre) light reaches, in metres: Detail Reach upward and "
-                + "downward. 12 = high ceilings and the floor below a balcony get the fine light too; 8 = the light updates "
-                + "cost about a third less and the light volumes take a third less video memory.", 96,
-                new AcceptableValueList<int>(8, 12)));
+                "How far above and below you the light has its full detail, in metres. Lower = better fps.", 96, new AcceptableValueList<int>(8, 12)));
             Layers = cfg.Bind(G, "Light Update Rate", 1, Basic(
-                "How much of the light is recalculated every frame. Higher costs more; lower is cheaper, and the light then "
-                + "takes longer to settle after something changes (walking into a new area).", 95,
-                new AcceptableValueList<int>(1, 2, 4, 8)));
-            Lamps = cfg.Bind(G, "Lamp Light", true, Basic(
+                "How quickly the light catches up when something changes. Higher = quicker, but lower fps.", 95, new AcceptableValueList<int>(1, 2, 4, 8)));
+            Lamps = cfg.Bind(G, "Lamp Light", true, Advanced(
                 "The map's lamps bounce their light too, and walls between a lamp and a surface block it. Off = sun and sky "
                 + "only. The lamps' own direct light is the game's either way.", 94));
-            AreaFills = cfg.Bind(G, "Map Fill Lights", 0.3f, Basic(
+            AreaFills = cfg.Bind(G, "Map Fill Lights", 0.3f, Advanced(
                 "How much is left of the soft lights a map was given to stand for bounced light. They cast no shadows and shine through "
                 + "walls, on top of the bounced light of this mod. Nearly all of them are on the Lab. Lower = darker corners and clearer "
                 + "shadows there. 1 = as the game has them, 0 = none (saves up to 1 ms there).", 93, new AcceptableValueRange<float>(0f, 1f)));
-            Moving = cfg.Bind(G, "Moving Lights", true, Basic(
+            PaintedShadows = cfg.Bind(G, "Painted Shadows", 1f, Advanced(
+                "How dark the game's painted-on shadows are: the dark smudges under vents, pipes, lamps and furniture that are there whether "
+                + "something casts a shadow or not. Nearly all of them are on the Lab. Lower them when Ray-Traced Panel Shadows draws the "
+                + "real ones. 1 = as the game has them, 0 = none.", 93, new AcceptableValueRange<float>(0f, 1f)));
+            Moving = cfg.Bind(G, "Moving Lights", true, Advanced(
                 "Flashlights bounce their light too - yours and the nearest few others that are on - following the light "
                 + "every frame. Costs something only while such a light is on near you. Needs Lamp Light.", 93));
             Scopes = cfg.Bind(G, "Indirect Light In Scopes", true, Basic(
-                "The scope's picture gets the bounced light too, so what you see through a scope is lit like what is around "
-                + "it. Costs a second, smaller pass while you look through a scope.", 92));
-            VrSupport = cfg.Bind(G, "VR Support", true, Basic(
+                "Bounced light in your scope's picture too.", 92));
+            VrSupport = cfg.Bind(G, "VR Support", true, Advanced(
                 "Runs the mod in VR (SPT-VR): the bounced light, each eye drawn on its own - about twice the flat screen's "
                 + "cost. VR keeps the voxel light (the ray-traced light is flat screen only); Ray-Traced Light Cells works in VR "
                 + "too. Off = the game's own lighting in VR.", 91));
-            ShareEyes = cfg.Bind(G, "Share Light Between Eyes", true, Basic(
-                "VR: the right eye takes the left eye's finished indirect light wherever the left eye sees the same surface, and "
-                + "looks the light up itself only where it can't (the outer edge of its view, around corners). Saves a little "
-                + "of the second eye's cost. Only while both eyes are drawn in a frame. Needs Steady Indirect Light. Off = each "
-                + "eye lit on its own.", 90));
-            SkipMaps = cfg.Bind(G, "Maps Without Indirect Light", "", Basic(
-                "Maps the mod stays off on, by the game's own map names, separated by commas, for example laboratory,labyrinth "
-                + "(the log names the map at the start of every raid). Empty = on everywhere. Read when a raid starts.", 89));
-            Glow = cfg.Bind(G, "Glowing Surfaces Give Light", true, Basic(
+            SkipMaps = cfg.Bind(G, "Maps Without Indirect Light", "", Advanced(
+                "Maps the mod stays off on, by the game's own map names, separated by commas, for example laboratory,labyrinth,hideout "
+                + "(the log names the map at the start of every raid). Empty = on everywhere. Read when a raid starts or the hideout is entered.", 89));
+            Glow = cfg.Bind(G, "Glowing Surfaces Give Light", true, Advanced(
                 "Glowing surfaces that have no lamp of their own - signs, screens, billboards, lit logos, Factory's daylit "
                 + "windows - give light too, bounced onto what is around them, as bright as the game draws them. The glow of "
                 + "a lamp's own fixture is left to that lamp's light. Switches at once; which surfaces glow is worked out "
                 + "when a raid starts.", 88));
-            Strings = cfg.Bind(G, "String Lights Give Light", true, Basic(
+            Strings = cfg.Bind(G, "String Lights Give Light", true, Advanced(
                 "The Christmas string lights give light: every bulb that is lit lights what is right beside it in its own colour, "
                 + "and all of them together light the area around them. No shadows from them up close. Does nothing on a map "
                 + "without them.", 88));
-            StringsStrength = cfg.Bind(G, "String Lights Strength", 1f, Basic(
+            StringsStrength = cfg.Bind(G, "String Lights Strength", 1f, Advanced(
                 "How bright the light from string lights is. 1 = what their glow gives.", 88, new AcceptableValueRange<float>(0f, 5f)));
-            ObjAmbientOff = cfg.Bind(G, "Remove Game Ambient From Objects", true, Basic(
-                "Loot, bodies, and your hands and gun: the light the game adds to them alone (a flat ambient, the same for the "
-                + "whole map indoors and out, and extra sky light on the hands, gun and loot) is taken out, so they are lit like "
-                + "the walls around them. Off = the game's light stays on them, on top of this mod's.", 87));
-            ObjRefl = cfg.Bind(G, "Object Reflections", ObjectReflectionsMode.Auto, Basic(
-                "Loot, bodies, and your hands and gun reflect a fixed picture built into their material (mostly a studio or "
-                + "outdoor photo), as bright in a dark room as in daylight. Game = as the game draws it. FollowTheLight = as "
-                + "bright as this mod's light where they are, against the open sky's: unchanged outdoors, dark in a dark room. "
-                + "Remove = taken off: with ReflectSix they reflect what is really around them instead; without it metal looks "
-                + "dull. Auto = Remove where ReflectSix draws its reflections, FollowTheLight elsewhere. A loot item that glows "
-                + "by itself dims in the dark with FollowTheLight and loses its glow with Remove.", 86));
-            ClothLight = cfg.Bind(G, "Light Through Cloth", 0.8f, Basic(
+            ObjShine = cfg.Bind(G, "Matte Object Reflections", 1f, Advanced(
+                "Loot, bodies, and your hands and gun: matte metal and plastic reflect too, only blurred. How strongly the light "
+                + "around them shows as that soft shine - dark in a dark place, nothing extra in full dark. 1 = what the material "
+                + "asks for, 0 = off (matte guns look almost black in shade). Parts smooth enough for ReflectSix get its real "
+                + "reflections instead.", 86, new AcceptableValueRange<float>(0f, 2f)));
+            ClothLight = cfg.Bind(G, "Light Through Cloth", 0.8f, Advanced(
                 "Sunlit cloth - tents, tarps, awnings, umbrellas, curtains, flags, camo nets - lets part of the sun through: "
                 + "its shaded side glows in the cloth's colour, and that light falls on what is under or behind it. How much "
                 + "of the sun on its sunlit side comes through. 0 = off (cloth stops light like a wall). Every light mode, "
                 + "flat screen and VR; with ray-traced light, Ray-Traced Textures must be on for the rays to tell cloth apart. "
                 + "The cloth found is listed in the log when a raid starts (with Debug Log on).", 85, new AcceptableValueRange<float>(0f, 1f)));
-            NetLight = cfg.Bind(G, "Even Light on Nets", true, Basic(
-                "Nets, fences, grates and far-off foliage - finer than the grid the indirect light is worked out on - get one "
-                + "light for the strands and for what is seen through them, as the game lights them, instead of each its own: "
-                + "the rings (moire) these showed go. Every light mode, flat screen and VR; a few depth reads per pixel. Off = "
-                + "each pixel its own surface's light.", 84));
             FineAo = cfg.Bind(G, "Fine Voxel AO", true, Basic(
-                "Shades what is shut in by things within about 1.5 m - between shelf planks, under a table, a low roof or an "
-                + "awning, in corners - that the light cells are too coarse to tell apart, from copies of the world round you, "
-                + "so it also sees what is off screen (a shelf above you): 12.5 cm voxels within 3 to 5 m of you (rebuilt every "
-                + "2 m you move), 25 cm out to 8 to 12 m (every 4 m), then the light's own 0.5 m voxels out to about 25 m, "
-                + "fading out there, where AOSix's AO takes over. The voxel light only (ray-traced light sees this already); "
-                + "flat screen, VR and scopes. Video memory: about 55 MB.", 83));
-            FineAoStrength = cfg.Bind(G, "Fine Voxel AO Strength", 0.5f, Basic(
+                "Soft shading in corners and tight spots near you. Only used while RT Global Illumination is off.", 83));
+            FineAoStrength = cfg.Bind(G, "Fine Voxel AO Strength", 0.5f, Advanced(
                 "How dark Fine Voxel AO makes shut-in places. 0 = none.", 82, new AcceptableValueRange<float>(0f, 1f)));
-            // advanced
             Smooth =cfg.Bind(G, "Smooth Indirect Light", true, Advanced(
                 "Smooths the light along each surface before it goes on the picture, hiding the blocky edges of the light "
                 + "cells. Off = the cells as they are.", 81));
@@ -274,125 +262,93 @@ namespace TraceSix.Source
                 + "their next turn. Caps the cost in cluttered places, which then settle a little slower. Cells that have "
                 + "just come into reach always send theirs. 100 = no cap.", 74, new AcceptableValueList<int>(100, 60, 45, 30)));
 
-            //--- 2. Glass ------------------------------------------------------------------------------------
-            GameGlassShading = cfg.Bind(L, "Game Window Glass Lit By TraceSix", true, Basic(
+            //--- 3. Glass ------------------------------------------------------------------------------------
+            GameGlassShading = cfg.Bind(L, "Game Window Glass Lit By TraceSix", true, Advanced(
                 "The game's own see-through windows and car windows drawn with TraceSix's glass: lit by TraceSix's light as the walls "
                 + "round them are (a car's windows in a dark garage stay dark, the sky shows in them only where the light comes from "
                 + "it), and with FogSix their fog is FogSix's at the glass - none where FogSix draws none, and a window near you takes "
                 + "the room's fog as the wall beside it does. Off = the game's window shader (or FogSix's Volumetric Glass).", 100));
-            GlassSeeThrough = cfg.Bind(L, "See-Through Glass Windows", true, Basic(
+            GlassSeeThrough = cfg.Bind(L, "See-Through Glass Windows", true, Advanced(
                 "Makes the glass-block windows the game draws as solid walls see-through: what is behind them shows "
                 + "through, blurred and tinted by the glass, while the mortar between the blocks stays solid. Off = the "
                 + "game's solid look. Switched during a raid, the map is read again: the indirect light drops out for some seconds.", 99));
-            GlassAlpha = cfg.Bind(L, "Glass Transparency", 0.2f, Basic(
+            GlassAlpha = cfg.Bind(L, "Glass Transparency", 0.2f, Advanced(
                 "See-Through Glass Windows: how much of what is behind the glass shows through - and, with Tinted Sunlight Through "
                 + "Glass, how deep the colour of the sunlight through it is (lower = deeper). 0 = the game's solid look, 1 = only what is behind it (its reflections stay).", 98, new AcceptableValueRange<float>(0f, 1f)));
-            GlassTint = cfg.Bind(L, "Glass Tint", 0.6f, Basic(
+            GlassTint = cfg.Bind(L, "Glass Tint", 0.6f, Advanced(
                 "See-Through Glass Windows: how much of the glass's own colour what is behind it (and the sunlight through "
                 + "it) takes. 0 = clear glass, 1 = the full colour.", 97, new AcceptableValueRange<float>(0f, 1f)));
-            GlassFrost = cfg.Bind(L, "Glass Frost", 0.4f, Basic(
+            GlassFrost = cfg.Bind(L, "Glass Frost", 0.4f, Advanced(
                 "See-Through Glass Windows: how blurred what is seen through the glass is. 0 = clear, 1 = strongly frosted.", 96,
                 new AcceptableValueRange<float>(0f, 1f)));
-            GlassSsr = cfg.Bind(L, "Glass Screen-Space Reflections", true, Basic(
+            GlassSsr = cfg.Bind(L, "Glass Screen-Space Reflections", true, Advanced(
                 "See-Through Glass Windows: the glass also mirrors what is on screen where its reflection meets it (looking along a "
                 + "glass wall); each eye sees its own in VR. Off = it reflects the light around "
                 + "it and the sky.", 95));
-            LensRefl = cfg.Bind(L, "Real Scope Lens Reflections", true, Basic(
+            LensRefl = cfg.Bind(L, "Real Scope Lens Reflections", true, Advanced(
                 GameValues.LensGlass + " mirrors the real surroundings, lit by TraceSix's light, "
                 + "instead of the fixed picture " + GameValues.LensMaker + " gives it. Only on the gun in your hands. With Ray Tracing (flat screen) "
                 + "it traces its reflection against the real geometry (one ray per Game Glass Reflection Pixel Step); in VR or "
                 + "without Ray Tracing it looks through TraceSix's voxel world. Off = " + GameValues.LensMaker + "'s own look. "
                 + GameValues.LensNone, 94));
 
-            //--- 3. Ray Tracing ------------------------------------------------------------------------------
+            //--- 2. Ray Tracing ------------------------------------------------------------------------------
             RtTest = cfg.Bind(R, "Ray Tracing", false, Basic(
-                "Hardware ray tracing against the map's real geometry (needs a GPU and driver with DirectX ray tracing "
-                + "tier 1.1). With it on the lighting comes from the rays: the sun's shadows of the map, its trees (swaying "
-                + "with the wind) and the characters near you, the lamps' shadows (the game's lamp shadow maps are switched "
-                + "off), the bounced light (the game's fill lights beside a lit lamp go dark), in scopes too. The game's own "
-                + "sun shadow is left to the grass. When a raid starts with it on, the game pauses for a few seconds, once, "
-                + "while the map is read in; that takes about 1 GB of video memory until the raid ends (switched off mid-raid, "
-                + "it is kept until then). The sun's and the lamps' ray-traced shadows each have their own switch below. Off = the "
-                + "voxel light and the game's own shadows.", 101));
+                "Turns on the ray-traced scene that all the ray tracing options below need.", 101));
             RtApply = cfg.Bind(R, "RT Global Illumination", true, Basic(
-                "The bounced light comes from the rays instead of the voxel lookup: shadowing and contact shading from the "
-                + "real geometry, with the voxel light cells answering for the light past the traced bounces and past Ray "
-                + "Length. Off = the voxel light, while the ray-traced shadows below keep working.", 100));
+                "Bounced light made with ray tracing. Off = the voxel light.", 100));
             RtStep = cfg.Bind(R, "Pixel Step", 3, Basic(
-                "Rays are traced from one pixel in every N x N. 1 = every pixel (about four times the cost of 2), "
-                + "2 = a quarter of them, 3 or 4 = cheaper and softer. Only for RT Global Illumination: with it off these rays "
-                + "are not traced at all.", 99, new AcceptableValueRange<int>(1, 4)));
-            RtSteadyEdges = cfg.Bind(R, "Steady Edges", true, Basic(
+                "One light ray for every N x N pixels. Higher = better fps, but softer light.", 99, new AcceptableValueRange<int>(1, 4)));
+            RtSteadyEdges = cfg.Bind(R, "Steady Edges", true, Advanced(
                 "Each screen pixel keeps its ray-traced light over the last frames where the traced pixels only land on its "
                 + "surface some of the time - object edges and things thinner than Pixel Step - so those flicker much less, also at "
                 + "a higher Pixel Step. The rest of the picture follows the light as before. Costs one full-screen "
                 + "pass and about 90 MB of video memory at 1440p (twice that in VR). Only for RT Global Illumination. Off = each "
                 + "pixel takes this frame's light alone.", 97));
-            RtMovePixels = cfg.Bind(R, "Move Traced Pixels", false, Basic(
+            RtMovePixels = cfg.Bind(R, "Move Traced Pixels", false, Advanced(
                 "The traced pixel moves to another spot of its Pixel Step block every frame, so over a few frames every screen "
                 + "pixel gets rays of its own: thin things (cables, railings, window bars) take their own light instead of the "
                 + "surface behind them, and a still picture at a higher Pixel Step comes closer to Pixel Step 1. Needs Steady "
                 + "Edges, which keeps each pixel's own light between the frames that trace it. No extra cost. Off = always the "
                 + "middle of the block.", 98));
             RtRays = cfg.Bind(R, "Rays Per Pixel", 1, Basic(
-                "Rays from each traced pixel per frame. More = less grain, about the whole cost again per ray. Only for RT "
-                + "Global Illumination.", 96,
-                new AcceptableValueRange<int>(1, 16)));
+                "Light rays for each traced pixel. More = less noise, but much lower fps.", 96, new AcceptableValueRange<int>(1, 16)));
             RtBounce = cfg.Bind(R, "Traced Second Bounce", true, Basic(
-                "Where a ray hits, one more ray, so the second bounce also comes from the real geometry instead of the light "
-                + "cells: less light leaking through thin walls, at a noticeable cost and a little more grain.", 95));
-            RtTextures = cfg.Bind(R, "Ray-Traced Textures", true, Basic(
+                "Traces the light's second bounce too. Less light leaks through walls, but lower fps.", 95));
+            RtTextures = cfg.Bind(R, "Ray-Traced Textures", true, Advanced(
                 "Rays take the real colour of the textures they hit, and leaves, fences and grates stop rays only where they "
                 + "are solid. Off = the voxels' coarser colours. About 100 MB of video memory at the default Ray-Traced "
                 + "Texture Size. Takes effect at the next raid.", 94));
             RtCells = cfg.Bind(R, "Ray-Traced Light Cells", true, Basic(
-                "The light cells - the bounced light that lights the picture in VR and wherever the ray-traced light does not, and "
-                + "what that light reads past its own bounces - are lit by rays against the map's real geometry instead of rays "
-                + "through the voxels: light through doorways and windows as the real openings let it, none through thin walls, "
-                + "the real colours of what the rays hit; and each cell learns the wall nearest it and lights nothing behind it, "
-                + "so light does not come through walls thinner than a cell. Flat screen and VR alike: in VR the map is then read in "
-                + "for it at the raid's start (the pause and the video memory Ray Tracing says). "
-                + "Needs Ray Tracing. Off = the voxel rays.", 93));
+                "Ray tracing for the voxel light: less of it leaks through walls. Works in VR too.", 93));
             RtSunShadows = cfg.Bind(R, "Ray-Traced Sun Shadows", true, Basic(
-                "The sun's shadows traced against the map's real geometry (its trees and the characters near you too): shadows as "
-                + "far as you can see, from small and thin things too, with edges that soften with distance from what casts them. "
-                + "The game's own sun shadow is then left to the grass. Needs Ray Tracing. Off = the game's own sun shadows.", 92));
+                "Sun shadows made with ray tracing. Off = the game's own.", 92));
             RtDirectLamps = cfg.Bind(R, "Ray-Traced Direct Lamp Shadows", true, Basic(
-                "The lamps' direct light shadowed by the real geometry: no lamp light through walls, shelves and floors. For the "
-                + "60 lamps that count most from where you are; the rest are drawn as the game draws them. The game's lamp shadow maps are "
-                + "then switched off and its fill lights beside a lit lamp go dark. Needs Ray Tracing. Off = the game's own "
-                + "lamp shadows and fill lights.", 91));
+                "Lamp shadows made with ray tracing, so lamps don't shine through walls. Off = the game's own.", 91));
+            RtPanels = cfg.Bind(R, "Ray-Traced Panel Shadows", true, Basic(
+                "Shadows for glowing light panels and tubes, which have none in the game. Mostly on the Lab.", 91));
             // GiRtDynamic: the characters (and their give-back to the game's sun shadow); GiRtTrees: the sway and wind
-            RtChars = cfg.Bind(R, "Trace Characters", true, Basic(
+            RtChars = cfg.Bind(R, "Trace Characters", true, Advanced(
                 "The characters within Non-Static Reach of you (Non-Static Max Characters at most, yours always) in the ray-traced "
                 + "scene: they cast their sun and lamp shadows from the rays and show in the ray-traced light and reflections. Off = "
-                + "the game's own sun shadows for them (and no lamp shadows while Ray-Traced Direct Lamp Shadows is on), and the "
-                + "time spent rebuilding them every frame saved. Needs Ray Tracing.", 90));
+                + "the game's own shadows for them (from lamps only while the sun's shadows are ray-traced: with those off, and where "
+                + "there is no sun, they cast no lamp shadow at all), and the time spent rebuilding them every frame saved. Needs Ray Tracing.", 90));
             RtSway = cfg.Bind(R, "Trace Swaying Trees", true, Basic(
-                "The trees in the ray-traced scene sway with the wind as the game draws them (within Swaying Tree Reach), the "
-                + "nearest bent branch by branch (Tree Wind Reach), so their traced shadows move with them. Off = the trees stand "
-                + "still in the rays: cheaper (the ray-traced scene is not refreshed for them), but their shadows do not sway with "
-                + "the tree you see. Needs Ray Tracing.", 89));
+                "Ray-traced tree shadows sway with the wind. Off = they stand still, for better fps.", 89));
             // GiRtDynamic's loose loot
-            RtLoot = cfg.Bind(R, "Trace Loose Loot", true, Basic(
-                "The loose loot near you (within Non-Static Reach) in the ray-traced scene, like the characters: it casts its lamp "
-                + "and sun shadows from the rays (with Ray-Traced Direct Lamp Shadows on it casts none otherwise), darkens the "
-                + "bounced light under and around it, and shows in the ray-traced reflections. Costs main-thread time for every "
-                + "item near you and a short pause the first time a new kind of item comes near. Needs Ray Tracing. Off = loot "
-                + "keeps the game's sun shadow and no lamp shadow.", 88));
-            RtSunScopes = cfg.Bind(R, "Ray-Traced Sun Shadows In Scopes", true, Basic(
+            RtSunScopes = cfg.Bind(R, "Ray-Traced Sun Shadows In Scopes", true, Advanced(
                 "The scope's picture traces its own sun shadows, so what you see through a scope is shadowed like what is "
                 + "around it. Needs Ray-Traced Sun Shadows. Off = the game's sun shadows while a scope is in use.", 80));
-            RtLampScopes = cfg.Bind(R, "Ray-Traced Lamp Shadows In Scopes", true, Basic(
+            RtLampScopes = cfg.Bind(R, "Ray-Traced Lamp Shadows In Scopes", true, Advanced(
                 "The scope's picture traces its own lamp shadows, so lamps light what you see through a scope as they light what is "
                 + "around it. Needs Ray-Traced Direct Lamp Shadows. Off = the game's own lamp shadow maps while the scope renders "
                 + "(it draws them for every lamp it sees).", 79));
-            RtGlassSun = cfg.Bind(R, "Tinted Sunlight Through Glass", true, Basic(
+            RtGlassSun = cfg.Bind(R, "Tinted Sunlight Through Glass", true, Advanced(
                 "Light through the see-through glass-block windows takes the glass's colour (as much as Glass Tint says) - deeper and "
                 + "a little darker the lower Glass Transparency is: the sunlight coming in, and the bounced light and sky light the "
                 + "windows let in, in every light mode, flat screen and VR. With ray-traced sun shadows the mortar between the blocks "
                 + "casts its shadow too. Needs See-Through Glass Windows. Off = the light comes through clear.", 87));
-            GameGlassTint = cfg.Bind(R, "Tinted Light Through Game Glass", true, Basic(
+            GameGlassTint = cfg.Bind(R, "Tinted Light Through Game Glass", true, Advanced(
                 "The game's own coloured windows - Interchange's glass dome, the blue panes of Streets and Ground Zero, the green "
                 + "glass in the Labs - colour the light through them as the see-through glass-block windows do: the sunlight coming in "
                 + "and the bounced light, in every light mode, flat screen and VR (the more see-through the pane, the paler its colour). "
@@ -400,42 +356,30 @@ namespace TraceSix.Source
                 + "found is listed in the log when a raid starts (with Debug Log on). Takes effect at the next raid. Off = the light "
                 + "comes through the game's glass clear.", 86));
             RtGameGlassRefl = cfg.Bind(R, "Ray-Traced Game Glass Reflections", true, Basic(
-                "What the game's windows and car windows reflect is traced against the map's real geometry (one ray per Game "
-                + "Glass Reflection Pixel Step), traced and lit as ReflectSix's ray-traced reflections are: the buildings, the room and the sky actually "
-                + "seen in that direction. Flat screen. Needs Ray Tracing and Game Window Glass Lit By TraceSix. "
-                + "Off = the light cells and the sky from the mirror direction.", 85));
-            RtGameGlassStep = cfg.Bind(R, "Game Glass Reflection Pixel Step", 2, Basic(
+                "Windows and car windows reflect what is really around them.", 85));
+            RtGameGlassStep = cfg.Bind(R, "Game Glass Reflection Pixel Step", 2, Advanced(
                 "Ray-Traced Game Glass Reflections and the scope glass of Real Scope Lens Reflections: one ray per N x N pixels of "
                 + "glass. 2 = sharper reflections at about four times the rays of 4, 8 = a quarter of them, softer. Only pixels "
                 + "showing glass get rays.", 84, new AcceptableValueRange<int>(1, 8)));
-            RtReflSmooth = cfg.Bind(R, "Smooth Light In Reflections", true, Basic(
+            RtReflSmooth = cfg.Bind(R, "Smooth Light In Reflections", true, Advanced(
                 "The bounced light on what a ray-traced reflection shows (ReflectSix's, the windows', the scope glass's) comes from "
                 + "the light cells, and each cell is a little too bright or too dark: spots in the reflection. On = averaged over "
                 + "the cells along the surface, about a metre round each point. Off = the cells as they are.", 83));
-            RtGlassDenoise = cfg.Bind(R, "Denoise Glass Reflections", true, Basic(
+            RtGlassDenoise = cfg.Bind(R, "Denoise Glass Reflections", true, Advanced(
                 "Ray-Traced Game Glass Reflections and the scope glass of Real Scope Lens Reflections: each ray's light is averaged "
                 + "over frames and smoothed where it is still grainy, as ReflectSix does its own. Off = each frame's rays as they are.", 83));
-            RtGameGlassBehind = cfg.Bind(R, "Ray-Traced Glass Behind Glass", true, Basic(
-                "Ray-Traced Game Glass Reflections also for a pane seen through another (the back of a glass kiosk through its front): "
-                + "rays only where one pane shows behind another. Off = that pane takes the light cells and the sky.", 82));
             RtLightScopes = cfg.Bind(R, "Ray-Traced Light In Scopes", true, Basic(
-                "The scope's picture traces its own bounced light, so what you see through a scope is lit like what is around it "
-                + "(with the voxel light it is lit by the voxel lookup). Each time you raise the scope it starts from the voxel light "
-                + "and the rays take over within a moment. While you look through a scope it costs about what the main picture's rays "
-                + "would at the scope's size (Scope Pixel Step 4 = about half that). Needs RT Global Illumination and "
-                + "Indirect Light In Scopes; flat screen only (in VR the picture keeps the voxel light, the scope too). Off = the "
-                + "voxel light in scopes.", 82));
-            RtScopeStep = cfg.Bind(R, "Scope Pixel Step", 4, Basic(
+                "Ray-traced bounced light in your scope's picture too. Needs RT Global Illumination.", 82));
+            RtScopeStep = cfg.Bind(R, "Scope Pixel Step", 4, Advanced(
                 "Pixel Step for the scope's picture (Ray-Traced Light In Scopes): rays from one pixel in every N x N of it. "
                 + "4 = about half the cost of 2, softer.", 81, new AcceptableValueRange<int>(1, 4)));
-            RtAo = cfg.Bind(R, "Ambient Occlusion", RtAoMode.ScreenSpace, Basic(
+            RtAo = cfg.Bind(R, "Ambient Occlusion", RtAoMode.ScreenSpace, Advanced(
                 "Fine contact shading on top of the ray-traced light, for what is smaller than its rays resolve (seams, the "
                 + "gap under a crate, where an object meets the floor). ScreenSpace = AOSix's AO (needs AOSix), which also "
                 + "covers bots and loot. RayTraced = short rays from every pixel: no screen-space halos, but only the map casts "
                 + "it. Off = none.", 78));
-            // advanced
             RtDynReach = cfg.Bind(R, "Non-Static Reach", 40f, Advanced(
-                "How far from you characters (bots, players, bodies, yours) and, with Trace Loose Loot, the loose loot are ray-traced, "
+                "How far from you characters (bots, players, bodies, yours; with Trace Characters) and loose loot are ray-traced, "
                 + "in metres: in the reflections, and casting "
                 + "their sun and lamp shadows from the rays. Farther = more characters a frame; past it they keep the game's shadow.", 77,
                 new AcceptableValueRange<float>(5f, 150f)));
@@ -460,11 +404,13 @@ namespace TraceSix.Source
                 new AcceptableValueRange<float>(1f, 200f)));
             RtHalf = cfg.Bind(R, "Half-Rate Tracing", true, Advanced(
                 "Each frame only half of the traced pixels trace a new ray, in a checkerboard that swaps every frame; the "
-                + "others reuse their kept samples. Halves the tracing cost for a little more grain. Needs Reuse Ray Samples.", 71));
-            RtReuse = cfg.Bind(R, "Reuse Ray Samples", true, Advanced(
+                + "others take their light from the rays around them. Halves the tracing cost. Off = calmer light on ceilings and "
+                + "in dim rooms, where few rays find any. Needs Denoise and Pre-Blur, or Reuse Ray Samples.", 71));
+            RtReuse = cfg.Bind(R, "Reuse Ray Samples", false, Advanced(
                 "ReSTIR GI: each traced pixel keeps the best of what its rays found, and takes over better finds from its "
-                + "last frame and from a neighbour (only where a ray confirms nothing is in the way). Much less grain in "
-                + "rooms lit by a lamp or a doorway.", 70));
+                + "last frame and from a neighbour (only where a ray confirms nothing is in the way). Neighbours then share the "
+                + "same finds, and the light boils: soft patches that wander over ceilings and dim walls. Off = every ray counts "
+                + "for itself, which is calmer and costs no more.", 70));
             RtReuseHistory = cfg.Bind(R, "Reuse History", 20, Advanced(
                 "Reuse Ray Samples: how many frames a kept sample may stand for. More = calmer light, but a rare bright find "
                 + "lingers as a blotch around it. Fewer = blotches clear faster, a little more grain.", 69,
@@ -511,12 +457,8 @@ namespace TraceSix.Source
                 "The most short rays a ray's end casts to find a light cell it can really see (which keeps light from leaking "
                 + "through thin walls). Past the limit that point takes no cell light: a little darker in clutter, never a "
                 + "leak. Higher = brighter in clutter, costs more there. 0 = no limit.", 59, new AcceptableValueRange<int>(0, 20)));
-            RtShadowRays = cfg.Bind(R, "Shadow Rays", RtShadowRaysMode.Half, Advanced(
-                "The ray-traced sun and lamp shadows. Full = a shadow ray from every pixel each frame; the sun's shadow is then blurred "
-                + "only over its real soft edge (wider the further it falls from what casts it) and held a few frames: sharp where a "
-                + "shadow meets what casts it, no trail behind a moving one. Half = every other pixel, swapping each frame: close to Full "
-                + "for half the rays. Quarter = one ray per 2 x 2 pixels, the four filled in over "
-                + "four frames: about a quarter of the rays, but moving shadows smear and their edges go jagged.", 58));
+            RtShadowRays = cfg.Bind(R, "Shadow Rays", RtShadowRaysMode.Half, Basic(
+                "Quality of the ray-traced sun and lamp shadows. Half and Quarter = better fps, but rougher shadows.", 91));
             RtShadowDn = cfg.Bind(R, "Denoise Ray-Traced Shadows", true, Advanced(
                 "The ray-traced sun and lamp shadows are filtered where they are still noisy - penumbras, spots lit by several lamps, "
                 + "the light of a moving flashlight - as AMD's FidelityFX shadow denoiser does it: each pixel keeps track of how much its "
@@ -673,7 +615,7 @@ namespace TraceSix.Source
                 "Every 10 seconds, the GPU's own time for each of TraceSix's passes and for the camera's G-buffer, light pass and "
                 + "whole render (each eye in VR), measured on the GPU: the headset's frame rate steps don't touch it, as they do "
                 + "frame times. Press the toggle key between two lines to compare with TraceSix off. Needs native/TraceSixRT.dll.", 79));
-            DebugLog = cfg.Bind(D, "Debug Log", false, Basic(
+            DebugLog = cfg.Bind(D, "Debug Log", false, Advanced(
                 "Log each raid's set-up in detail (what was found, built and attached, the sky and cloud-shadow sources, a "
                 + "start-up report with the longest frames), every voxel volume rebuild (meshes, frames, time), now and then what "
                 + "the light volumes hold, and every 300 frames the ray tracing's GPU time and video memory.", 77));
@@ -682,6 +624,7 @@ namespace TraceSix.Source
                 "Writes to the log each time a ray-traced sun shadow disappears from something for one to three frames: where, which "
                 + "meshes, what had blocked the sun, and what changed on that frame. Costs some frame time while on.", 76));
 
+            GiPresets.Start(cfg, Preset, cfg.Bind("Internal", "LastPreset", GiPresets.VoxelGi, Hidden("Do not modify")));
             Tidy(cfg);
             cfg.SaveOnConfigSet = save;
             cfg.Save();

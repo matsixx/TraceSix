@@ -111,6 +111,7 @@ namespace TraceSix.Source
             {
                 _moverCount = 0;
                 GiveBack(-1);
+                LetRest(-1);
                 if (!_sentEmpty) { Send(rc, slot, 0, 0, 0); _sentEmpty = true; }
                 return;
             }
@@ -152,14 +153,18 @@ namespace TraceSix.Source
                 bool hasBounds = false;
                 Bounds around = default;
                 bool waiting = false;   // (a part whose mesh is not handed over yet: the character keeps the game's shadow until it is)
+                bool lower = false;     // a lower level of detail is the one drawn
+                foreach (Part part in c.parts)
+                    if (part.lod > 0 && part.r != null && part.r.enabled && part.r.isVisible) { lower = true; break; }
                 foreach (Part part in c.parts)
                 {
                     Renderer r = part.r;
                     if (r == null || part.mesh == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
-                    // a part out of the game's shadow: its mode as the game has it, and its first level of detail whether
-                    // drawn or not (isVisible no longer tells: off-screen, it still casts into view)
+                    // a part out of the game's shadow: its mode as the game has it. Its first level of detail counts whether drawn
+                    // or not: off-screen, it still casts into view (KeepSkinned) - unless it is kept from drawing on purpose
                     bool taken = _taken.TryGetValue(r.GetInstanceID(), out Taken t);
-                    if (taken ? part.lod > 0 : !r.isVisible) continue;
+                    bool drawn = taken || r.isVisible;
+                    if (taken ? part.lod > 0 : !drawn && (part.lod > 0 || part.lod == 0 && lower || r.forceRenderingOff)) continue;
                     ShadowCastingMode sm = taken ? t.was : r.shadowCastingMode;
                     // (your first-person body: the shadow-only parts are the whole of you; others: what is drawn)
                     if (own ? sm == ShadowCastingMode.Off : sm == ShadowCastingMode.ShadowsOnly) continue;
@@ -169,7 +174,9 @@ namespace TraceSix.Source
                         if (n <= 0 || verts + n > MaxVerts) continue;
                         if (!Registered(part.mesh, false)) { waiting |= !_meshes.ContainsKey(Key(part.mesh, false)); continue; }
                         SkinnedMeshRenderer s = part.skin;
+                        bool skinnedNow = taken || part.lod <= 0 && KeepSkinned(s, frame) || drawn;
                         if ((s.vertexBufferTarget & GraphicsBuffer.Target.Raw) == 0) { s.vertexBufferTarget |= GraphicsBuffer.Target.Raw; waiting = true; continue; }   // (skinned with it from the next frame)
+                        if (!skinnedNow) continue;
                         GraphicsBuffer gb = null;
                         try { gb = s.SkinnedBuffer(); } catch (Exception) { }
                         if (gb == null) continue;
@@ -214,6 +221,7 @@ namespace TraceSix.Source
             int traced = chars;
             TraceLoot(world, camPos, reach2, now, frame, take, ref chars, ref rigid);
             GiveBack(take ? frame : -1);
+            LetRest(frame);
             _ints[0] = chars;
             _ints[1] = rigid;
             for (int i = 0; i < _nr; i++) Push(ref _ints, ref _ni, _rigidInts[i]);
@@ -260,6 +268,11 @@ namespace TraceSix.Source
                 foreach (Taken t in _taken.Values) if (t.how == 2) hidden++;
                 Plugin.MyLog.LogInfo("[TraceSix] Characters traced: " + _taken.Count + " part(s) out of the game's sun shadow (" + hidden
                     + " shadow-only ones not drawn), their shadows from the rays.");
+            }
+            if (_kept.Count > 0 && !_saidKept)
+            {
+                _saidKept = true;
+                Plugin.MyLog.LogInfo("[TraceSix] Characters traced: " + _kept.Count + " part(s) kept moving while nothing draws them, for their lamp shadows.");
             }
         }
 
@@ -506,7 +519,7 @@ namespace TraceSix.Source
             {
                 // (a shadow-only part the game already keeps from drawing: left alone)
                 if (m == ShadowCastingMode.Off || m == ShadowCastingMode.ShadowsOnly && (r.forceRenderingOff || own && !TakeOwnShadowParts)) return;
-                t = new Taken { r = r, skin = part.skin, was = m, wasOffscreen = part.skin != null && part.skin.updateWhenOffscreen };
+                t = new Taken { r = r, skin = part.skin, was = m, wasOffscreen = part.skin != null && part.skin.updateWhenOffscreen && !_kept.Remove(id) };
                 _taken[id] = t;
                 Apply(t);
             }
@@ -553,11 +566,44 @@ namespace TraceSix.Source
             _drop.Clear();
         }
 
+        // --- the traced parts nothing draws ---------------------------------------------------------------------------
+        // Unity skins what is drawn. Your own head, chest and gear are shadow-only, and with the lamps' shadow maps off
+        // (GiLightPass) and no sun of the rays' (the Lab, the Labyrinth, "Ray-Traced Sun Shadows" off) no shadow map draws them; nor
+        // anyone outside the view. The lamps' rays need them all the same: skinned off-screen while they are traced.
+        private sealed class Kept { public SkinnedMeshRenderer skin; public int since, frame; }
+        private static readonly Dictionary<int, Kept> _kept = new Dictionary<int, Kept>();   // (only those the game doesn't skin off-screen itself)
+        private static bool _saidKept;
+
+        // True once it is skinned whether drawn or not (from the frame after the first call).
+        private static bool KeepSkinned(SkinnedMeshRenderer s, int frame)
+        {
+            int id = s.GetInstanceID();
+            if (!_kept.TryGetValue(id, out Kept k))
+            {
+                if (s.updateWhenOffscreen) return true;
+                s.updateWhenOffscreen = true;
+                _kept[id] = k = new Kept { skin = s, since = frame };
+            }
+            k.frame = frame;
+            return frame > k.since;
+        }
+
+        // Every part not kept in keepFrame back as it was (-1: all).
+        private static void LetRest(int keepFrame)
+        {
+            if (_kept.Count == 0) return;
+            _drop.Clear();
+            foreach (var kv in _kept) if (kv.Value.frame != keepFrame) { if (kv.Value.skin != null) kv.Value.skin.updateWhenOffscreen = false; _drop.Add(kv.Key); }
+            foreach (int id in _drop) _kept.Remove(id);
+            _drop.Clear();
+        }
+
         // GiRaid, every frame: all back once Record stops running (the ray tracing off, no main camera) or the rays give the
         // game its sun shadow back.
         internal static void Tick()
         {
             if (_taken.Count > 0 && (Time.frameCount - _frame > 2 || !GiSunWorld.RaysOwnSun || !TakeCharacters || !CharactersOn && !LootOn)) GiveBack(-1);
+            if (_kept.Count > 0 && (Time.frameCount - _frame > 2 || !CharactersOn)) LetRest(-1);
         }
 
         // A rigid part into this frame's lists: its mesh, whether it is your own, whether its transform mirrors, its materials,
@@ -1018,7 +1064,7 @@ namespace TraceSix.Source
 
         // --- the held item's own motion, for the ray-traced histories -----------------------------------------------------
         // Your hands and gun bob with the walk and sway and tilt with the view - not as the camera or your body's root moves,
-        // which is all the histories went by: a smear, or fresh grain, on them while moving. RTTEMPORAL, RTAOTEMPORAL,
+        // which is all the histories went by: a smear, or fresh grain, on them while moving. RTTEMPORAL, RTFULLHIST, RTAOTEMPORAL,
         // RTSUNTEMPORAL and RTLAMPTEMPORAL take a point within the held item's box (+ HandsMargin: the hands round it) back by
         // its motion since the last frame (GiHeld), before the camera's. Set once a frame before all of them (GiRt).
         public static bool HandsMotion = true;
@@ -1062,11 +1108,12 @@ namespace TraceSix.Source
         internal static void EndRaid()
         {
             GiveBack(-1);
+            LetRest(-1);
             Array.Clear(_movers, 0, MaxMovers);
             _moverCount = 0;
             _rootsBefore.Clear();
             _handsAnchor = 0;
-            _saidTaken = false;
+            _saidTaken = _saidKept = false;
             FreeOld(0, true);
             _chars.Clear();
             _meshes.Clear();

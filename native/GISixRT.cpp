@@ -45,6 +45,7 @@
 #include "build/GISixRTAo.h"      // g_GISixRTAo: its CSAo, the ray-traced ambient occlusion
 #include "build/GISixRTRefl.h"    // g_GISixRTRefl: its CSRefl, SSRSix's off-screen reflection rays
 #include "build/GISixRTCells.h"   // g_GISixRTCells: its CSCells, the light cells' rays
+#include "build/GISixRTPanel.h"   // g_GISixRTPanel: its CSPanel, the shadow rays toward the glowing panels
 #include "build/GISixRTSun.h"     // g_GISixRTSun: its CSSun, the sun's shadow for the picture
 #include "build/GISixRTSunMap.h"  // g_GISixRTSunMap: its CSSunMap, the fog's sun shadow map
 #include "build/GISixRTWind.h"     // g_GISixRTWind: GISixRTWind.hlsl's CSWind, the trees' wind
@@ -1716,7 +1717,7 @@ static ComPtr<ID3D12RootSignature> gRoot;
 static ComPtr<ID3D12PipelineState> gPso;
 static ComPtr<ID3D12PipelineState> gPsoAo;   // CSAo, on the same root signature (null: it failed to build - no AO)
 static ComPtr<ID3D12PipelineState> gPsoRefl; // CSRefl, the same (null: no reflection rays)
-static ComPtr<ID3D12PipelineState> gPsoCells; // CSCells, the same (null: the light cells march the voxels)
+static ComPtr<ID3D12PipelineState> gPsoCells, gPsoPanel; // CSCells, the same (null: the light cells march the voxels)
 static ComPtr<ID3D12PipelineState> gPsoSun;  // CSSun, the same (null: no sun shadows)
 static ComPtr<ID3D12PipelineState> gPsoSunMap;  // CSSunMap, the fog's sun shadow map (null: none)
 static ComPtr<ID3D12DescriptorHeap> gHeap;
@@ -1739,11 +1740,14 @@ static ComPtr<ID3D12GraphicsCommandList4> gListSun;
 // its constants), riding the main trace (GiRtFogMap).
 // Set 4 is the scope's light rays ("Ray-Traced Light In Scopes", GiRtCamera on the scope camera): CSMain on the scope's
 // own rays, reuse rays, open cells, ray ends, hit colours and lamp list, events 72 / 76 + slot.
-static const int kExtraSets = 5;
-static const bool kXRefl[kExtraSets] = { false, false, false, true, false };
-static const bool kXMap[kExtraSets] = { false, true, false, false, false };
-static const bool kXLight[kExtraSets] = { false, false, false, false, true };
+// Set 5 is the shadow rays toward the glowing panels ("Ray-Traced Panel Shadows", GiPanels): rays as a reflection set's,
+// one output (1 / 0: gets there or not), CSPanel, riding the main trace.
+static const int kExtraSets = 6;
+static const bool kXRefl[kExtraSets] = { false, false, false, true, false, true };
+static const bool kXMap[kExtraSets] = { false, true, false, false, false, false };
+static const bool kXLight[kExtraSets] = { false, false, false, false, true, false };
 static const int kXScopeLight = 4;
+static const int kXPanel = 5;
 struct ExtraSun
 {
     ExtraParams p[kSlots];
@@ -1782,7 +1786,7 @@ static int ExtraRun(int x, const ExtraGo& g);
 static void ExtraDone(int x, int slot, int ring, UINT64 done, const ExtraGo& g);
 static void ExtraCollect(int x, int slot);
 static const char* kXName[kExtraSets] = { "sun shadows in the scope", "fog sun shadow map", "sun shadows on the glass in the scope",
-                                          "light cells' rays", "light rays in the scope" };
+                                          "light cells' rays", "light rays in the scope", "shadows of the glowing panels" };
 static const int kXCells = 3;
 static UINT64 gMainIssues = 0;   // main traces run (Issue): the cells' set refreshes the top level when none ran since its last
 static ComPtr<ID3D12QueryHeap> gQueries;
@@ -1817,7 +1821,7 @@ static void DropTextures()
 
 static void DropPipeline()
 {
-    gRoot.Reset(); gPso.Reset(); gPsoAo.Reset(); gPsoRefl.Reset(); gPsoCells.Reset(); gPsoSun.Reset(); gPsoSunMap.Reset(); gHeap.Reset(); gList.Reset(); gListSun.Reset(); gQueries.Reset(); gQueryRead.Reset();
+    gRoot.Reset(); gPso.Reset(); gPsoAo.Reset(); gPsoRefl.Reset(); gPsoCells.Reset(); gPsoPanel.Reset(); gPsoSun.Reset(); gPsoSunMap.Reset(); gHeap.Reset(); gList.Reset(); gListSun.Reset(); gQueries.Reset(); gQueryRead.Reset();
     for (int i = 0; i < kRing; i++) { gAlloc[i].Reset(); gAllocSun[i].Reset(); gLampBuf[i].Reset(); gAllocUsed[i] = false; gAllocFence[i] = 0; }
     for (int x = 0; x < kExtraSets; x++)
     {
@@ -1909,6 +1913,9 @@ static bool EnsurePipeline()
     pd.CS = { g_GISixRTCells, sizeof(g_GISixRTCells) };
     hr = g12->CreateComputePipelineState(&pd, IID_PPV_ARGS(&gPsoCells));
     if (FAILED(hr)) { Log("[TraceSixRT] light cells pipeline failed (0x%08lX): the light cells march the voxels", (unsigned long)hr); gPsoCells.Reset(); }
+    pd.CS = { g_GISixRTPanel, sizeof(g_GISixRTPanel) };
+    hr = g12->CreateComputePipelineState(&pd, IID_PPV_ARGS(&gPsoPanel));
+    if (FAILED(hr)) { Log("[TraceSixRT] panel shadow pipeline failed (0x%08lX): no ray-traced panel shadows", (unsigned long)hr); gPsoPanel.Reset(); }
     pd.CS = { g_GISixRTSun, sizeof(g_GISixRTSun) };
     hr = g12->CreateComputePipelineState(&pd, IID_PPV_ARGS(&gPsoSun));
     if (FAILED(hr)) { Log("[TraceSixRT] sun shadow pipeline failed (0x%08lX): no ray-traced sun shadows", (unsigned long)hr); gPsoSun.Reset(); }
@@ -3730,14 +3737,15 @@ static bool ExtraPrepare(int x, int slot, ExtraGo& g)
     bool lamp = light ? f.lampCount > 0 && !X.lampFailed
                       : !refl && !map && f.lampO && f.lampCount > 0 && (((int)(f.c[29] + 0.5f)) & 2) && !X.lampFailed;
     if (!gSceneReady || !gTlas || !gGeoBuf || (!f.o && !map && !lamp) || !f.out[0] || X.failed) return false;
-    if ((refl || light) && (!f.o || !f.d || !f.out[1] || !f.out[2] || !f.out[3])) return false;
+    if ((refl || light) && (!f.o || !f.d)) return false;
+    if ((refl && x != kXPanel || light) && (!f.out[1] || !f.out[2] || !f.out[3])) return false;
     if (light && !f.out[4]) return false;
     if (!EnsureDevices((ID3D11Resource*)f.out[0]) || !gSceneReady) return false;
     if (!EnsurePipeline()) { gStatus = RT_BUILD_FAILED; gSceneReady = 0; return false; }
-    ID3D12PipelineState* pso = light ? gPso.Get() : x == kXCells ? gPsoCells.Get() : refl ? gPsoRefl.Get() : map ? gPsoSunMap.Get() : gPsoSun.Get();
-    if (!pso || (refl ? gReflFailed : !light && gSunFailed)) return false;
+    ID3D12PipelineState* pso = light ? gPso.Get() : x == kXCells ? gPsoCells.Get() : x == kXPanel ? gPsoPanel.Get() : refl ? gPsoRefl.Get() : map ? gPsoSunMap.Get() : gPsoSun.Get();
+    if (!pso || (x == kXPanel ? false : refl ? gReflFailed : !light && gSunFailed)) return false;
     if (!EnsureExtraList(x)) { Log("[TraceSixRT] a command list could not be made: no ray-traced %s this session", kXName[x]); X.failed = true; return false; }
-    // the outputs in use: a sun set's shadow and (bit 4 of c[29]) glass colour; a reflection set's four; the light set's five
+    // the outputs in use: a sun set's shadow and (bit 4 of c[29]) glass colour; a reflection set's four (the panels': one); the light set's five
     // ray ends and (unless they failed) the hit colours
     void* want[kXOut] = { f.out[0] };
     if (refl) { want[1] = f.out[1]; want[2] = f.out[2]; want[3] = f.out[3]; }
@@ -4099,6 +4107,8 @@ static void Guarded(int eventId)
         else if (eventId >= 68 && eventId < 68 + kSlots) DynTake(eventId - 68);   // the characters
         else if (eventId >= 72 && eventId < 72 + kSlots) ExtraIssue(kXScopeLight, eventId - 72);   // the scope's light rays
         else if (eventId >= 76 && eventId < 76 + kSlots) ExtraCollect(kXScopeLight, eventId - 76);
+        else if (eventId >= 80 && eventId < 80 + kSlots) ExtraIssue(kXPanel, eventId - 80);   // the panels' shadow rays
+        else if (eventId >= 84 && eventId < 84 + kSlots) ExtraCollect(kXPanel, eventId - 84);
         else if (eventId == 40) ProbeShareBuffer();
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -4124,9 +4134,9 @@ RT_EXPORT void* RtGetRenderEventFunc() { return (void*)&OnRenderEvent; }
 // An older DLL has no such export: GiRt finds that and leaves the ray tracing off.
 // (SPT50 is set by build.bat for the DLL of that version, which has GISixReadback.h's exports too)
 #ifdef SPT50
-RT_EXPORT int RtApiVersion() { return 36; }
+RT_EXPORT int RtApiVersion() { return 38; }
 #else
-RT_EXPORT int RtApiVersion() { return 35; }
+RT_EXPORT int RtApiVersion() { return 37; }
 #endif
 // 1: the looks for glass go through the whole map's top level instead of the glass's own (SixBench's comparison)
 RT_EXPORT void RtGlassWhole(int on) { gGlassWhole.store(on); }
@@ -4297,6 +4307,7 @@ RT_EXPORT void RtSetExtraSun(int set, int slot, void* sunO, void* sunOut, void* 
 }
 // A reflection set's frame (3 = the light cells' rays, events 60 / 64): its rays' starts (xyz less gCam, w = 1) and
 // directions (w = how far), its hit, lamp, cell and colour out (as ReflectSix's: RtSetRefl), CSRefl's constants.
+// 5 = the panels' shadow rays (events 80 / 84): the hit alone (x = 1 gets there, 0 blocked).
 RT_EXPORT void RtSetExtraRefl(int set, int slot, void* o, void* d, void* hit, void* pick, void* cell, void* col, const float* c)
 {
     if (set < 0 || set >= kExtraSets || !kXRefl[set]) return;

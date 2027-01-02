@@ -1165,6 +1165,7 @@ namespace TraceSix.Source
         // advance on every frame it draws, not on the game's frame number.
         private int _scopeDrawn;
         private int RaysFrame => Scope ? _scopeDrawn : Time.frameCount;
+        private float _frameTime = 0.01f;   // a slow mean, seconds
         private readonly IntPtr[] _pOutScope = new IntPtr[6];   // (the light set's outputs: _pOut's five, then the hit colours)
         private Camera _cam;
         private CommandBuffer _cbTrace, _cbLate, _cbRays, _cbWait;
@@ -1258,7 +1259,7 @@ namespace TraceSix.Source
         private bool _hadLampRes;
         private Vector2 _lampResP;
         private IntPtr _pLampO;
-        private int _passLampRays = -1, _passLampTemporal = -1, _lampCur;
+        private int _passLampRays = -1, _passLampTemporal = -1, _passPanelRays = -1, _passPanelTemporal = -1, _lampCur;
         // the lamps' share made before the lighting this frame (OnPreRender); ReSTIR DI's kept-reservoir index, the
         // frame's sun pixel and whether it ran - taken over only after this frame's rays pass has read last frame's (ApplyLampState)
         private bool _lampEarly, _pendHadRes;
@@ -1367,6 +1368,10 @@ namespace TraceSix.Source
         private int _w, _h, _step, _rays, _cur;
         private bool _lightSized;                // the light rays' buffers are at Pixel Step's size (else TokenGrid)
         private const int TokenGrid = 8;
+        private const int HitBands = 6;          // pictures one above the other in the hit colours' texture, for each ray
+        private const float RetryAfter = 10f;
+        private float _retryAt;                  // textures that could not be made are tried again then: till then no ray tracing here
+        private int _saidRays;
         private readonly float[] _c = new float[32];   // (the native side reads 32: kConst)
         // the last frame's camera (the denoiser finds where each surface point was on its picture)
         private bool _hasPrev, _wasDenoised, _wasStab, _lightRan;
@@ -1928,14 +1933,14 @@ namespace TraceSix.Source
         // The rays' ends are lit from the light volumes: the indirect light must be running on this camera.
         // a stereo camera too, with GiConfig.RtVr (fixed off)
         private bool RtOn() => Scope ? ScopeLightOn()
-                               : GiConfig.RtTest.Value && !GiTest.RtOff && GiRt.Ready && GiConfig.On && GiProbes.Ready && GiAssets.Probes != null
+                               : Time.unscaledTime >= _retryAt && GiConfig.RtTest.Value && !GiTest.RtOff && GiRt.Ready && GiConfig.On && GiProbes.Ready && GiAssets.Probes != null
                                  && (!_cam.Stereo() || GiConfig.VrSupport.Value && GiConfig.RtVr.Value) && _cam.allowHDR && _cam.actualRenderingPath == RenderingPath.DeferredShading;
 
         // "Ray-Traced Light In Scopes": the scope's rays light its picture this frame - only while the main picture is lit by
         // rays (GiRt.Applying; never in VR) and the scope has its light pass (Indirect Light In Scopes). The scope's GiCamera asks the
         // same in the same frame, and leaves its own last pass out then.
         internal bool ScopeLightOn() =>
-            Scope && isActiveAndEnabled && !_scopeBroken && _cam != null && GiConfig.RtLightScopes.Value && GiConfig.Scopes.Value && GiRt.Applying
+            Scope && isActiveAndEnabled && !_scopeBroken && Time.unscaledTime >= _retryAt && _cam != null && GiConfig.RtLightScopes.Value && GiConfig.Scopes.Value && GiRt.Applying
             && GiConfig.RtTest.Value && !GiTest.RtOff && !GiTest.RtLate && !GiTest.RtNoTrace && GiRt.Ready && GiRt.PictureRays && GiConfig.On
             && GiProbes.Ready && GiAssets.Probes != null && !_cam.Stereo() && _cam.allowHDR && _cam.actualRenderingPath == RenderingPath.DeferredShading;
 
@@ -2112,6 +2117,8 @@ namespace TraceSix.Source
                 _passLampResFin = _mat.FindPass("RTLAMPRESFIN");
                 _passLampRays = _mat.FindPass("RTLAMPRAYS");       // ("Ray-Traced Direct Lamp Shadows": without them, none)
                 _passLampTemporal = _mat.FindPass("RTLAMPTEMPORAL");
+                _passPanelRays = _mat.FindPass("RTPANRAYS");       // ("Ray-Traced Panel Shadows": without them, none)
+                _passPanelTemporal = _mat.FindPass("RTPANTEMPORAL");
                 _passPre = _mat.FindPass("RTPREBLUR");
                 _passGuideKeep = _mat.FindPass("RTGUIDEKEEP");
                 _passGuideAdd = _mat.FindPass("RTGUIDEADD");
@@ -2165,7 +2172,17 @@ namespace TraceSix.Source
             int w = _cam.pixelWidth, h = _cam.pixelHeight;
             int step = lightRays ? Mathf.Clamp(Scope ? GiConfig.RtScopeStep.Value : GiConfig.RtStep.Value, 1, 4) : 1;
             int rays = !lightRays ? 1 : GiTest.RtRays > 0 ? GiTest.RtRays : Mathf.Clamp(GiConfig.RtRays.Value, 1, 16);   // (GiTest: SixBench's detail run)
+            // (the hit colours' texture is the tallest: no more rays than fit it)
+            int tallest = SystemInfo.maxTextureSize / HitBands;
+            while (lightRays && (h + step - 1) / step > tallest) step++;
             int gw = lightRays ? (w + step - 1) / step : TokenGrid, gh = lightRays ? (h + step - 1) / step : TokenGrid;
+            int asked = rays;
+            rays = Mathf.Min(rays, Mathf.Max(tallest / gh, 1));
+            if (rays < asked && _saidRays != rays)
+            {
+                _saidRays = rays;
+                Plugin.MyLog.LogInfo("[TraceSix] Ray tracing: Rays Per Pixel " + asked + " is more than fits a texture with " + gw + "x" + gh + " pixels traced: " + rays + " traced.");
+            }
             if (!AllCreated() || w != _w || h != _h || step != _step || rays != _rays || stereo != _stereo || lightRays != _lightSized)
             {
                 _lightSized = lightRays;
@@ -2181,8 +2198,7 @@ namespace TraceSix.Source
                 _pick2 = Target("TraceSixRT Second Lamp Picks", gw, gh * rays, RenderTextureFormat.ARGBHalf);
                 _cell = Target("TraceSixRT Cell Reads", gw, gh * rays, RenderTextureFormat.ARGBHalf);
                 // the second band: the hits' glow; bands 2 - 5: the glass on the rays' ways (TraceSixProbes RtGlassAt)
-                _alb = Target("TraceSixRT Hit Colours", gw, gh * rays * 6, RenderTextureFormat.ARGB32);
-                _pAlb = _alb.GetNativeTexturePtr();
+                _alb = Target("TraceSixRT Hit Colours", gw, gh * rays * HitBands, RenderTextureFormat.ARGB32);
                 _raw = Target("TraceSixRT Raw Light", gw, gh, RenderTextureFormat.ARGBHalf);
                 _hitD = Target("TraceSixRT Ray Lengths", gw, gh, RenderTextureFormat.RHalf);
                 _blur = Target("TraceSixRT Blurred Once", gw, gh, RenderTextureFormat.ARGBHalf);
@@ -2211,6 +2227,19 @@ namespace TraceSix.Source
                     }
                     eh.hasPrev = false;
                 }
+                _w = w;
+                _h = h;
+                _step = step;
+                _rays = rays;
+                if (!AllCreated())
+                {
+                    FreeTargets();
+                    _retryAt = Time.unscaledTime + RetryAfter;
+                    Plugin.MyLog.LogWarning("[TraceSix] Ray tracing: its textures (" + gw + "x" + gh + ", " + rays + " ray(s) each) could not be made on '" + _cam.name
+                        + "' - video memory full? Off there, tried again in " + RetryAfter.ToString("0") + " s.");
+                    return;
+                }
+                _pAlb = _alb.GetNativeTexturePtr();
                 _pRayO = _rayO.GetNativeTexturePtr();
                 _pRayD = _rayD.GetNativeTexturePtr();
                 _pRayV = _rayV.GetNativeTexturePtr();
@@ -2221,10 +2250,6 @@ namespace TraceSix.Source
                 _pOut[4] = _cell.GetNativeTexturePtr();
                 for (int i = 0; i < 5; i++) _pOutScope[i] = _pOut[i];
                 _pOutScope[5] = _pAlb;
-                _w = w;
-                _h = h;
-                _step = step;
-                _rays = rays;
                 _hasPrev = false;
                 _said = false;
             }
@@ -2261,8 +2286,8 @@ namespace TraceSix.Source
             bool vis = !GiTest.RtNoVis && _passOpen >= 0;
             RenderTexture open = vis ? GiRt.OpenCells() : null;
             bool reuse = lightRays && GiConfig.RtReuse.Value && !GiTest.RtNoReuse;
-            // half the pixels traced a frame (needs the reuse), shorter sun rays
-            bool half = GiConfig.RtHalf.Value && reuse && !GiTest.RtFullRate && lightPrev;
+            // half the pixels traced a frame: the others take the light of the rays round them (Pre-Blur) or their kept samples (the reuse)
+            bool half = GiConfig.RtHalf.Value && (reuse || denoise && GiConfig.RtPreBlur.Value && _passPre >= 0) && !GiTest.RtFullRate && lightPrev;
             _c[16] = vis ? 1f : 0f; _c[17] = reuse ? 1f : 0f; _c[18] = half ? 1f : 0f;
             _c[19] = GiTest.RtVisNoLimit ? 0f : Mathf.Clamp(GiConfig.RtCellVisRays.Value, 0, 20);   // SeenCell's most check rays
             _c[20] = GiTest.RtSun1000 ? 1000f : GiConfig.RtSunLen.Value;
@@ -2337,12 +2362,16 @@ namespace TraceSix.Source
                 open = null;
                 _c[16] = 0f;
             }
+            bool panels = false;   // "Ray-Traced Panel Shadows" (GiPanels), riding this trace
             if (Scope)
                 GiRt.SetScopeLight(slot, _pRayO, _pRayD, reuse ? _pRayV : IntPtr.Zero, open != null ? GiRt.OpenPtr : IntPtr.Zero, _pOutScope, _c, _lamps, lamps);
             else
             {
                 // FogSix's sun shadow map, riding this trace (its constants from these)
                 GiRtFogMap.Prepare(slot, _c, pos, !stereo && !GiTest.RtNoTrace);
+                bool panelsCan = !stereo && !GiTest.RtNoTrace && _passPanelRays >= 0 && _passPanelTemporal >= 0;
+                if (panelsCan) GiUnity.Planes(_cam.cullingMatrix, _viewPlanes);
+                panels = GiPanels.Prepare(slot, _c, pos, _viewPlanes, w, h, panelsCan);
                 GiRt.SetFrame(slot, _pRayO, _pRayD, reuse ? _pRayV : IntPtr.Zero, open != null ? GiRt.OpenPtr : IntPtr.Zero, _pOut, _c, _lamps);
             }
 
@@ -2359,6 +2388,7 @@ namespace TraceSix.Source
             // lighting, where the light is needed. Off: both after lighting, back to back, as before.
             bool early = !GiTest.RtLate;
             CommandBuffer rc = early ? _cbRays : cb;
+            if (!Scope) GiPanels.Before(rc, panels && early);
             var grid = new Vector4(gw, gh, step, rays);
             // "Move Traced Pixels": the traced pixel moves round its block from frame to frame - only with Steady Edges, which keeps
             // a pixel's own light between the frames that trace it; else the block's middle, as before
@@ -2386,9 +2416,11 @@ namespace TraceSix.Source
             // kept while the setting is on or ShadowGuide shows it
             float keep = denoise && !relax && !GiTest.RtNoShadowGuide ? Mathf.Clamp01(GiConfig.RtShadowKeep.Value) : 0f;
             var shadowG = new Vector4(keep, keep > 0f || view == RtViewMode.ShadowGuide ? Mathf.Min(1.5f, len) : 0f, 0f, 0f);
-            // at objects' edges: the most frames of a neighbour's history (8 = the bench's), y unused, the
-            // guide's tolerance from its grain
-            var edge = new Vector4(!GiTest.RtEdge8 ? 1000f : 8f, 0f,
+            // at objects' edges: the most frames of a neighbour's history (8 = the bench's); how many times more frames light that rests
+            // may keep, about two seconds of them, 3 to 11; the guide's tolerance from its grain
+            _frameTime = Mathf.Lerp(_frameTime, Mathf.Clamp(Time.unscaledDeltaTime, 0.002f, 0.05f), 0.02f);
+            float rest = Mathf.Clamp(2f / (_frameTime * Mathf.Clamp(GiConfig.RtHistory.Value, 4, 64)), 4f, 12f) - 1f;
+            var edge = new Vector4(!GiTest.RtEdge8 ? 1000f : 8f, rest,
                                    !GiTest.RtGuideFrames ? 1f : 0f, 0f);
             // "Guided Light Rays" (not for the albedo view: its rays are the camera's)
             bool guide = lightRays && GiConfig.RtGuide.Value && !GiTest.RtUnguided && !albView && fast.w <= 0f && GuideOk && _passGuideKeep >= 0 && _passGuideAdd >= 0;
@@ -2487,6 +2519,7 @@ namespace TraceSix.Source
                     rc.DrawProcedural(Matrix4x4.identity, _mat, _passLampSel, MeshTopology.Triangles, 3);
                 }
             }
+            if (panels) GiPanels.Rays(rc, _mat, _passPanelRays, _hasPrev);
             // the reflection rays handed over are ours with the game glass's: ReflectSix's copied into the top rows, the
             // glass's placed under them
             if (refl && _reflRowsO != null)
@@ -2524,6 +2557,20 @@ namespace TraceSix.Source
             // ... and collected: D3D11 waits for it here
             GiGpuTimer.Pass(cb, cb.name, "light rays traced (waited for)");
             if (!GiTest.RtNoTrace) cb.IssuePluginEvent(GiRt.Func, (Scope ? GiRt.ScopeLightCollect : 20) + slot);
+            // the panels' share, before the game draws them (its area lights come after the lighting)
+            if (panels)
+            {
+                RenderTexture share = GiPanels.Gather(cb, _mat, _passPanelTemporal, out RenderTexture m2);
+                if (ShadowDnWanted() && EnsureDn(GiPanels.Filtered, "TraceSixRT Panel Shadow Denoised", w, h))
+                {
+                    GiGpuTimer.Pass(cb, cb.name, "panel shadows: filter");
+                    ShadowDn(cb, share, m2, GiPanels.Filtered, true);
+                    share = GiPanels.Filtered[0];
+                }
+                GiPanels.Publish(cb, share, pos);
+                GiPanels.Draw(cb);
+            }
+            else if (!Scope) GiPanels.None(cb);
             // "Ray-Traced Direct Lamp Shadows": the lamps' picks into the share of the lamps' light that gets through, per
             // pixel (LampShare) - made before the lighting with the rays (above), else (SixBench's "traced after
             // lighting") here, after the lighting, for the next frame's light pass

@@ -33,6 +33,8 @@ if errorlevel 1 ( popd & echo [build] AO shader FAILED & exit /b 1 )
 if errorlevel 1 ( popd & echo [build] reflection shader FAILED & exit /b 1 )
 %DXC% -nologo -T cs_6_5 -E CSCells -O3 -Fh build\GISixRTCells.h -Vn g_GISixRTCells %HLSL%
 if errorlevel 1 ( popd & echo [build] light cells shader FAILED & exit /b 1 )
+%DXC% -nologo -T cs_6_5 -E CSPanel -O3 -Fh build\GISixRTPanel.h -Vn g_GISixRTPanel %HLSL%
+if errorlevel 1 ( popd & echo [build] panel shadow shader FAILED & exit /b 1 )
 %DXC% -nologo -T cs_6_5 -E CSSun -O3 -Fh build\GISixRTSun.h -Vn g_GISixRTSun %HLSL%
 if errorlevel 1 ( popd & echo [build] sun shader FAILED & exit /b 1 )
 %DXC% -nologo -T cs_6_5 -E CSSunMap -O3 -Fh build\GISixRTSunMap.h -Vn g_GISixRTSunMap %HLSL%

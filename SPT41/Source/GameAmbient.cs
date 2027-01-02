@@ -15,7 +15,8 @@ namespace TraceSix.Source
     // colour to every pixel. The probe light replaces that term, so it has to be off while the probes light
     // the picture. The pass reads the SH as shader globals (_SHAr.. _SHC); a value set on its MATERIAL takes
     // precedence over a global, so zeros on the material switch the term off and leave the rest of the pass
-    // (reflections, the fog fill) alone, whichever shader the material runs (the game's or AOSix's port).
+    // (reflections) alone, whichever shader the material runs (the game's or AOSix's port). Its flat part on pale surfaces goes the
+    // same way, by the sun direction it reads (GiGlow).
     //
     // The material is shared by every camera the game lights (scopes too), so GiCamera zeroes it only around the
     // main camera's render. A value once set on a material cannot be unset: from then on its copy has to
@@ -28,6 +29,7 @@ namespace TraceSix.Source
             Shader.PropertyToID("_SHBr"), Shader.PropertyToID("_SHBg"), Shader.PropertyToID("_SHBb"), Shader.PropertyToID("_SHC")
         };
 
+        private static readonly int IdReflection = Shader.PropertyToID("_ReflectionIntensity");
         private static bool _zeroed, _logged;
         private static AmbientLight[] _owners = new AmbientLight[0];
         private static float _nextFind;
@@ -37,12 +39,22 @@ namespace TraceSix.Source
         public static void Zero()
         {
             Collect();
+            bool flat = GiGlow.FlatSun(out Vector4 sun);
             foreach (Material m in _touched)
             {
                 if (m == null) continue;
                 foreach (int id in Ids) m.SetVector(id, Vector4.zero);
+                if (flat) m.SetVector(GiGlow.IdSun, sun);
             }
             _zeroed = true;
+        }
+
+        // How strongly the game adds its sky reflection (1 with its SSR on, else by how wet it is).
+        public static float SkyReflection(Camera camera)
+        {
+            foreach (AmbientLight o in _owners)
+                if (o != null && o._screenAmbientBlock != null) return o._screenAmbientBlock.GetFloat(IdReflection);
+            return 0f;
         }
 
         // After the main camera has rendered.
@@ -60,6 +72,7 @@ namespace TraceSix.Source
                 Material m = _touched[i];
                 if (m == null) { _touched.RemoveAt(i); continue; }
                 foreach (int id in Ids) m.SetVector(id, Shader.GetGlobalVector(id));
+                m.SetVector(GiGlow.IdSun, Shader.GetGlobalVector(GiGlow.IdSun));
             }
         }
 

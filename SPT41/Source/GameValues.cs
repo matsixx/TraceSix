@@ -16,7 +16,7 @@ namespace TraceSix.Source
         // The marker property the bundle's light pass shader has (another one = an older bundle)
         public const string LightPassMark = "_GISixLightV1";
         // The native part's RtApiVersion (GISixRT.cpp): raised whenever an export's arguments change
-        public const int NativeApi = 35;
+        public const int NativeApi = 37;
         // Renderers GiSunWorld goes through in a frame
         public const int SunSweepPerFrame = 1000;
 

@@ -55,6 +55,8 @@ namespace TraceSix.Source
         public static bool RtEdge8, RtGuideFrames; // the edge fixes each off, whatever the settings say
         public static int LightPass = -1;   // 1 = TraceSix's copy of the game's light pass, 0 = the game's (-1 = as set)
         public static bool RtNoDirectLamps; // no ray-traced direct lamp shadows, whatever the setting says
+        public static bool RtNoPanels;      // no ray-traced panel shadows, whatever the setting says
+        public static bool RtNoShapes;      // ... no lamps lit by their own shape
         public static bool RtNoShadowDn;    // the ray-traced shadows not denoised, whatever the setting says
         public static bool RtNoLampReuse;   // the lamp choice without ReSTIR DI, whatever the setting says
         public static bool NoHandOver;      // each volume answers out to 2 cells from its window's edge, then the next at once (no hand-over band)
@@ -77,7 +79,7 @@ namespace TraceSix.Source
         public static bool RtNoFogMap;   // no traced sun map for FogSix (its shafts read the game's shadow maps: only the grass)
         public static bool RtTreesStill; // the trees in the rays stand still (no top-level refresh for them)
         public static bool RtNoCharacters; // no characters in the rays (their game sun shadows back)
-        public static bool RtNoLoot;       // no loose loot in the rays, whatever Trace Loose Loot says
+        public static bool RtNoLoot;       // no loose loot in the rays, (the bench)
         public static bool NoCloth;        // no light through cloth, whatever Light Through Cloth says
         public static bool NoSteady;       // Steady Indirect Light off, whatever it is set to
         public static bool NoVis;          // Cell Visibility neither built nor read (its maps kept)
@@ -219,7 +221,7 @@ namespace TraceSix.Source
             "light through the glass tinted (the sun's rays and the light cells' rays looking for glass on their way, against none; look at a sunlit glass-block window)|as set|rt: glass sunlight untinted",
             "the rays' looks for glass going through the whole map instead of the glass's own scene (+ = what its own scene saves)|rt: glass in the whole map|as set",
             "characters in the rays (every ray's second look, at them; against none, their game sun shadows back)|as set|rt: no characters",
-            "loose loot in the rays (with Trace Loose Loot on; against none: its game sun shadows back)|as set|rt: no loose loot",
+            "loose loot in the rays (against none: its game sun shadows back)|as set|rt: no loose loot",
             "sun rays skipping surfaces facing away from the sun (- = what the skip saves)|rt: sun skips facing away|as set",
             "sun rays skipping the surfaces that get no sunlight anyway (- = what the skip saves)|as set|rt: sun from every surface",
             "spread ray samples (the lasting spatial samples; against borrowing a neighbour for one frame)|as set|rt: no spread",
@@ -286,7 +288,7 @@ namespace TraceSix.Source
             RtFullRate = RtFullCells = RtSun1000 = false;
             RtAo = -1;
             LightPass = -1;
-            RtNoDirectLamps = RtNoShadowDn = RtNoLampReuse = NoGlow = RtNoStereo = RtNoSteadyEdges = RtStillPixels = RtNoFarHold = NoSnow = false;
+            RtNoDirectLamps = RtNoPanels = RtNoShapes = RtNoShadowDn = RtNoLampReuse = NoGlow = RtNoStereo = RtNoSteadyEdges = RtStillPixels = RtNoFarHold = NoSnow = false;
             GlassOff = GlassNoLight = GlassOneTap = GameGlassOff = false;
             GlassNoSun = GlassNoSsr = GlassNoCopy = GlassOwnDrawOff = GlassNoMv = false;
             RtSunSkip = RtSunAll = RtVisNoLimit = false;
@@ -382,6 +384,8 @@ namespace TraceSix.Source
                 case "light pass: own": LightPass = 1; break;
                 case "light pass: game": LightPass = 0; break;
                 case "rt: no direct lamp shadows": RtNoDirectLamps = true; break;
+                case "rt: no panel shadows": RtNoPanels = true; break;
+                case "rt: no shaped lamps": RtNoShapes = true; break;
                 case "rt: no shadow denoiser": RtNoShadowDn = true; break;
                 case "rt: no lamp reuse": RtNoLampReuse = true; break;
                 case "glow off": NoGlow = true; break;

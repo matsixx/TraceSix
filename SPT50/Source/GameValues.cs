@@ -18,7 +18,7 @@ namespace TraceSix.Source
         // SPT 5.0 lights them
         public const string LightPassMark = "_GISixLight5";
         // The native part's RtApiVersion (GISixRT.cpp): raised whenever an export's arguments change
-        public const int NativeApi = 36;
+        public const int NativeApi = 38;
         // Renderers GiSunWorld goes through in a frame
         public const int SunSweepPerFrame = 250;
 

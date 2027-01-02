@@ -7,6 +7,7 @@
 // See LICENSE.txt for the full license, or <https://www.gnu.org/licenses/>.
 
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -15,6 +16,8 @@ namespace TraceSix.Source
     // "Ray-Traced Game Glass Reflections": what the game's window glass mirrors (GAMEGLASS, GiGameGlassShading) traced
     // against the map's real triangles instead of read from the light cells and the sky. Flat screen with Ray Tracing.
     // - Every pane's triangles in ONE GPU buffer, made at the raid's set-up from the map's finest detail (VoxelScene).
+    //   Behind them a normal for each corner, one across shallow bends (GiSmoothNormals, worked out on another thread): with the
+    //   triangles' own a curved windshield mirrors in pieces.
     // - Each frame ONE draw of that buffer at 1 / Game Glass Reflection Pixel Step of the picture's size (GAMEGLASSRAYS): the nearest pane the picture
     //   shows (its drawn side only), a mirror ray off it. "Ray-Traced Glass Behind Glass": a second draw, the nearest pane behind
     //   that one, in the rows under the first.
@@ -32,6 +35,8 @@ namespace TraceSix.Source
         private static readonly List<GiGlass.Pane> _panes = new List<GiGlass.Pane>();
         private static readonly HashSet<long> _paneIds = new HashSet<long>();
         private static GraphicsBuffer _tris;
+        private static Task<Vector3[]> _smoothing;
+        private static bool _smooth;   // the normals are in _tris
         private static int _triVerts, _gw, _gh, _placed;   // (_placed: the layers placed this frame)
         private static RenderTexture _o, _d;   // (_o carries the draw's depth buffer: the nearest pane wins)
         private static Material _mat;
@@ -59,6 +64,8 @@ namespace TraceSix.Source
             _tris?.Release();
             _tris = null;
             _triVerts = 0;
+            _smoothing = null;
+            _smooth = false;
             FreeTargets();
             Shader.SetGlobalVector(IdRt, Vector4.zero);
             _said = false;
@@ -83,6 +90,21 @@ namespace TraceSix.Source
         internal static void Ready()
         {
             if (_mapRead && _panes.Count > 0 && GiConfig.RtTest.Value && GiConfig.RtGameGlassRefl.Value) Make();
+            if (_smoothing != null && _smoothing.IsCompleted) TakeNormals();
+        }
+
+        private static void TakeNormals()
+        {
+            if (_smoothing.Exception == null)
+            {
+                Vector3[] all = _smoothing.Result;
+                _tris?.Release();
+                _tris = new GraphicsBuffer(GraphicsBuffer.Target.Structured, all.Length, 12);
+                _tris.Upload(all);
+                _smooth = true;
+            }
+            else Plugin.MyLog.LogWarning("[TraceSix] Ray-Traced Game Glass Reflections: no smooth normals, every triangle mirrors as a flat one: " + _smoothing.Exception.InnerException);
+            _smoothing = null;
         }
 
         // The panes' triangles into the buffer
@@ -91,6 +113,8 @@ namespace TraceSix.Source
             _tris?.Release();
             _tris = null;
             _triVerts = 0;
+            _smoothing = null;
+            _smooth = false;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var pts = new List<Vector3>();
             int used = 0, unread = 0, outside = 0;
@@ -101,6 +125,7 @@ namespace TraceSix.Source
                 _tris = new GraphicsBuffer(GraphicsBuffer.Target.Structured, pts.Count, 12);
                 _tris.Upload(pts);
                 _triVerts = pts.Count;
+                _smoothing = GiSmoothNormals.Start(pts);
             }
             Plugin.LogDetail("[TraceSix] Ray-Traced Game Glass Reflections: " + used + " of " + _panes.Count + " window glass panes in one GPU buffer, "
                 + pts.Count / 3 + " triangles (" + sw.ElapsedMilliseconds + " ms)"
@@ -180,7 +205,7 @@ namespace TraceSix.Source
             {
                 // (the second: only what lies behind the first's starts, read from where they were copied)
                 if (layer > 0) rc.SetGlobalTexture(IdRayFront, o);
-                rc.SetGlobalVector(IdRayLayer, new Vector4(layer, row, 0f, 0f));
+                rc.SetGlobalVector(IdRayLayer, new Vector4(layer, row, _smooth ? _triVerts : 0f, 0f));
                 rc.SetRenderTarget(GiMrt.Of(_o, _d), _o);
                 rc.ClearRenderTarget(true, true, Color.clear);   // (o.w 0 = no ray: CSRefl and RTREFLSHADE skip it)
                 if (_panesNow) rc.DrawProcedural(Matrix4x4.identity, _mat, _pass, MeshTopology.Triangles, _triVerts);

@@ -2,7 +2,7 @@
 
   <!-- For both projects, SPT41 and SPT50. The version number stands only here, one for both. -->
   <PropertyGroup>
-    <ModVersion>2.0.2</ModVersion>
+    <ModVersion>2.0.3</ModVersion>
     <AssemblyName>TraceSix</AssemblyName>
     <RootNamespace>TraceSix</RootNamespace>
     <AssemblyVersion>$(ModVersion)</AssemblyVersion>

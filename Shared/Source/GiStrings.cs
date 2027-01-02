@@ -28,7 +28,8 @@ namespace TraceSix.Source
     // are kinds and clusters of their own, in the lists all the time: off, their colour is black and their clusters are passed over.
     // The long thin strips that glow (GiEmission.IsStrip: a line of light round a roof's edge) are lit the same way, with "Glowing
     // Surfaces Give Light": as points along them, each lighting what is in front of it. A ray meets one so rarely that their light
-    // came in splotches. No brighter than StripMost; String Light Strength is not theirs.
+    // came in splotches. No brighter than StripMost; String Light Strength is not theirs. Shorter or thicker ones (light bars: some maps
+    // have hundreds) are a few points each, BarStep apart, and have no share close by: that one's price is each point's.
     internal static class GiStrings
     {
         public static int FewestCopies = 100;
@@ -45,6 +46,7 @@ namespace TraceSix.Source
         private const float FaintRay = 3e-4f;                // (STR_FAINT)
         private static readonly float[] Spacing = { 1f, 2f };
         private const float StripStep = 0.25f, StripSlice = 0.05f, StripAhead = 0.05f;   // m: a strip's points this far apart, summed from slices this wide, this far in front of it
+        private const float BarStep = 1f, BarSlice = 0.2f;   // m: the same of a bar
         private const float StripFar = 100f;                 // m: further than this from every strip (and no bulbs) nothing is worked out
         private const int Strips = 1 << 16;                  // a tag: the game's switch (GiLampGroups), + for a strip this x (1 + about which way it faces)
 
@@ -57,7 +59,7 @@ namespace TraceSix.Source
             public readonly List<Vector4> at = new List<Vector4>();   // xyz = a bulb's middle, w = its size squared (1 = as the mesh is)
         }
 
-        private struct Bulb { public Vector3 pos, way; public float size; public int kind, tag; public Vector3 col; }   // way: a strip's facing
+        private struct Bulb { public Vector3 pos, way; public float size; public int kind, tag; public Vector3 col; public bool bar; }   // way: a strip's facing; bar: no share close by
 
         private sealed class Strip
         {
@@ -66,10 +68,19 @@ namespace TraceSix.Source
             public int group;
             public Vector3[] corners;   // three a triangle, in the world
             public int[] verts;         // which of the mesh's vertices they are
+            public bool bar;            // short or thick: few points, none of its light close by
+            // read for the worker thread:
+            public string name;
+            public int matId;
+            public Vector4 glow;        // GiEmission.Glow.col0
+            public Vector2[] uv;
+            public Vector2 scale, offset;
+            public Color32[] px;        // the material's texture, w x h
+            public int w = 1, h = 1;
             public bool hidden;         // out of sight as the map was read (for the log)
         }
 
-        private struct StripPoint { public Vector3 pos, way, light; public int tag; }
+        private struct StripPoint { public Vector3 pos, way, light; public int tag; public bool bar; }
 
         // What the worker thread makes of the bulbs.
         private sealed class Layout
@@ -79,6 +90,9 @@ namespace TraceSix.Source
             public float[] lists;                  // _GiStrList: the bricks, their cells, the cells' bulbs
             public Vector4[] bulbs;                // _GiStrBulbIn: the bulbs, then a strip's points' facings (w 0; 100 = not a strip's)
             public bool hasBulbs, hasStrips;
+            public Vector4[] cols;                 // the kinds' light and tags
+            public int[] colTag;
+            public string strips, failed;          // for the log
             public Vector4[] clusters;             // three each: where, light, facing (w 1 = a strip's); the small ones, then the big ones
             public int small, big;
             public Vector3[] bigMin;               // a big cluster's cell
@@ -161,8 +175,8 @@ namespace TraceSix.Source
 
         // A long thin glowing strip (GiEmission.Allowed): the triangles of one material of a mesh, in the world.
         public static bool TakesStrips => GiAssets.StringsCompute != null;
-        public static void Consider(Mesh mesh, Material mat, int group, Vector3[] corners, int[] verts, bool hidden) =>
-            _strips.Add(new Strip { mesh = mesh, mat = mat, group = group, corners = corners, verts = verts, hidden = hidden });
+        public static void Consider(Mesh mesh, Material mat, int group, Vector3[] corners, int[] verts, bool bar, bool hidden) =>
+            _strips.Add(new Strip { mesh = mesh, mat = mat, group = group, corners = corners, verts = verts, bar = bar, hidden = hidden });
 
         // The map's meshes are all in: how much light each kind gives, and the lists made on a worker thread.
         public static void Build()
@@ -184,8 +198,8 @@ namespace TraceSix.Source
             var bulbs = new List<Bulb>();
             var said = new StringBuilder();
             int n = 0;
-            System.Array.Clear(_cols, 0, _cols.Length);
-            System.Array.Clear(_colTag, 0, _colTag.Length);
+            var cols = new Vector4[MostKinds];
+            var tags = new int[MostKinds];
             foreach (Kind k in kinds)
             {
                 if (n >= MostKinds) break;
@@ -196,8 +210,8 @@ namespace TraceSix.Source
                 said.Append("\n    ").Append(k.at.Count).Append(" x '").Append(k.mesh.name).Append("' (").Append(k.mat.name).Append(k.group == 0 ? "): " : GiLampGroups.On(k.group) ? ", switched on): " : ", switched off): ")
                     .Append(why == null ? "light at 1 m " + power.ToString("F4") : "left out, " + why);
                 if (why != null || Mathf.Max(power.x, Mathf.Max(power.y, power.z)) <= 1e-6f) continue;
-                _cols[n] = power;
-                _colTag[n] = k.group;
+                cols[n] = power;
+                tags[n] = k.group;
                 foreach (Vector4 a in k.at)
                 {
                     float size = Mathf.Min(a.w, 15f);
@@ -206,32 +220,83 @@ namespace TraceSix.Source
                 n++;
             }
             if (kinds.Count > 0) Plugin.LogDetail("[TraceSix] String lights: " + bulbs.Count + " bulbs of " + n + " kinds, read in " + sw.ElapsedMilliseconds + " ms." + said);
-            if (_strips.Count > 0) AddStrips(bulbs, ref n);
+            Strip[] strips = _strips.ToArray();
             _strips.Clear();
-            if (bulbs.Count == 0) return;
-            Bulb[] all = bulbs.ToArray();
+            sw.Restart();
+            Read(strips);
+            long read = sw.ElapsedMilliseconds;
+            if (bulbs.Count == 0 && strips.Length == 0) return;
             float near = Near, reach = Reach;
-            _job = Task.Run(() => Make(all, near, reach));
+            _job = Task.Run(() =>
+            {
+                string told = null, failed = null;
+                if (strips.Length > 0) told = AddStrips(strips, bulbs, n, cols, tags, read, ref failed);
+                Layout lay = bulbs.Count > 0 ? Make(bulbs.ToArray(), near, reach) : new Layout();
+                lay.cols = cols;
+                lay.colTag = tags;
+                lay.strips = told;
+                lay.failed = failed;
+                return lay;
+            });
+        }
+
+        // What the strips' meshes and materials hold (the main thread's part: PointsOf does the rest).
+        private static void Read(Strip[] strips)
+        {
+            var uvs = new Dictionary<int, Vector2[]>();
+            var maps = new Dictionary<int, (Color32[] px, int w, int h)>();
+            foreach (Strip s in strips)
+            {
+                s.name = "'" + s.mesh.name + "' (" + s.mat.name + ")";
+                s.matId = s.mat.GetInstanceID();
+                try
+                {
+                    GiEmission.Glow g = GiEmission.Of(s.mat);
+                    s.glow = g.col0;
+                    if (!uvs.TryGetValue(s.mesh.GetInstanceID(), out s.uv)) uvs[s.mesh.GetInstanceID()] = s.uv = ReadUv(s.mesh);
+                    if (g.tex0 != null)
+                    {
+                        if (!maps.TryGetValue(g.tex0.GetInstanceID(), out (Color32[] px, int w, int h) map))
+                        {
+                            map.w = Mathf.Min(g.tex0.width, 512);
+                            map.h = Mathf.Min(g.tex0.height, 512);
+                            map.px = ReadTexture(g.tex0, map.w, map.h);
+                            maps[g.tex0.GetInstanceID()] = map;
+                        }
+                        (s.px, s.w, s.h) = map;
+                    }
+                    s.scale = s.mat.HasProperty("_MainTex") ? s.mat.GetTextureScale("_MainTex") : Vector2.one;
+                    s.offset = s.mat.HasProperty("_MainTex") ? s.mat.GetTextureOffset("_MainTex") : Vector2.zero;
+                }
+                catch (System.Exception e)
+                {
+                    s.corners = new Vector3[0];
+                    Plugin.MyLog.LogWarning("[TraceSix] The glowing strip " + s.name + " could not be read (" + e.GetType().Name + ": " + e.Message + "): it gives no light.");
+                }
+                s.mesh = null;
+                s.mat = null;
+            }
         }
 
         // The strips as points, a kind for each material (and switch): its light on average, how much of it a point has in its size.
-        private static void AddStrips(List<Bulb> bulbs, ref int n)
+        // (Worker thread, from here to PointsOf: no Unity objects.) Returns what the log says of them.
+        private static string AddStrips(Strip[] strips, List<Bulb> bulbs, int n, Vector4[] cols, int[] tags, long read, ref string failed)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var said = new StringBuilder();
             var byKind = new Dictionary<(int mat, int group), List<StripPoint>>();
-            var uvs = new Dictionary<Mesh, Vector2[]>();
-            var maps = new Dictionary<Texture, (Color32[] px, int w, int h)>();
-            int first = bulbs.Count, firstKind = n;
-            foreach (Strip s in _strips)
+            int first = bulbs.Count, firstKind = n, bars = 0;
+            foreach (Strip s in strips)
             {
-                var key = (s.mat.GetInstanceID(), s.group);
+                if (s.bar) bars++;
+                var key = (s.matId, s.group);
                 if (!byKind.TryGetValue(key, out List<StripPoint> points)) byKind[key] = points = new List<StripPoint>();
                 int was = points.Count;
-                try { PointsOf(s, points, uvs, maps); }
-                catch (System.Exception e) { Plugin.MyLog.LogWarning("[TraceSix] The glowing strip '" + s.mesh.name + "' could not be read (" + e.GetType().Name + ": " + e.Message + "): it gives no light."); }
+                try { PointsOf(s, points); }
+                catch (System.Exception e) { failed = failed ?? "The glowing strip " + s.name + " could not be worked out (" + e.GetType().Name + ": " + e.Message + "): it gives no light."; }
                 if (was < points.Count && said.Length < 2000)
-                    said.Append("\n    '").Append(s.mesh.name).Append("' (").Append(s.mat.name).Append(") at ").Append(points[was].pos.ToString("F0")).Append(": ").Append(points.Count - was).Append(" points").Append(s.hidden ? ", out of sight as the map was read" : "");
+                    said.Append("\n    ").Append(s.name).Append(" at ").Append(Down(points[was].pos.x + 0.5f)).Append(", ").Append(Down(points[was].pos.y + 0.5f)).Append(", ").Append(Down(points[was].pos.z + 0.5f))
+                        .Append(": ").Append(points.Count - was).Append(s.bar ? " points, a bar" : " points").Append(s.hidden ? ", out of sight as the map was read" : "");
             }
             foreach (var e in byKind)
             {
@@ -241,46 +306,38 @@ namespace TraceSix.Source
                 if (most <= 1e-7f) continue;
                 int kind = Mathf.Min(n, MostKinds - 1);   // (more kinds than there is room for: the last ones share a colour)
                 if (kind == n) n++;
-                _cols[kind] = sum / (sum.x + sum.y + sum.z) * (most / (8f * Mathf.PI));
-                _colTag[kind] = Strips | e.Key.group;
+                cols[kind] = sum / (sum.x + sum.y + sum.z) * (most / (8f * Mathf.PI));
+                tags[kind] = Strips | e.Key.group;
                 foreach (StripPoint p in e.Value)
-                    bulbs.Add(new Bulb { pos = p.pos, way = p.way, size = 8f * (p.light.x + p.light.y + p.light.z) / most, kind = kind, tag = p.tag, col = p.light / Mathf.PI });
+                    bulbs.Add(new Bulb { pos = p.pos, way = p.way, size = 8f * (p.light.x + p.light.y + p.light.z) / most, kind = kind, tag = p.tag, col = p.light / Mathf.PI, bar = p.bar });
             }
-            Plugin.LogDetail("[TraceSix] Glowing strips: " + _strips.Count + " long thin ones, lit as " + (bulbs.Count - first) + " points of " + (n - firstKind) + " kinds, read in " + sw.ElapsedMilliseconds + " ms." + said);
+            return "Glowing strips: " + strips.Length + " long thin ones (" + bars + " of them bars), lit as " + (bulbs.Count - first) + " points of " + (n - firstKind) + " kinds, read in " + read + " ms, worked out in "
+                + sw.ElapsedMilliseconds + " ms (worker thread)." + said;
         }
 
         // A strip's points: its triangles in thin slices along their longest side, the slices of a StripStep cell that face one way
         // as one point. Each slice's light: its glow there, no brighter than StripMost (linear), x its area.
-        private static void PointsOf(Strip s, List<StripPoint> into, Dictionary<Mesh, Vector2[]> uvs, Dictionary<Texture, (Color32[] px, int w, int h)> maps)
+        private static void PointsOf(Strip s, List<StripPoint> into)
         {
-            GiEmission.Glow g = GiEmission.Of(s.mat);
-            if (!uvs.TryGetValue(s.mesh, out Vector2[] uv)) uvs[s.mesh] = uv = ReadUv(s.mesh);
-            (Color32[] px, int w, int h) map = (null, 1, 1);
-            if (g.tex0 != null && !maps.TryGetValue(g.tex0, out map))
-            {
-                map.w = Mathf.Min(g.tex0.width, 512);
-                map.h = Mathf.Min(g.tex0.height, 512);
-                map.px = ReadTexture(g.tex0, map.w, map.h);
-                maps[g.tex0] = map;
-            }
-            Vector2 scale = s.mat.HasProperty("_MainTex") ? s.mat.GetTextureScale("_MainTex") : Vector2.one;
-            Vector2 offset = s.mat.HasProperty("_MainTex") ? s.mat.GetTextureOffset("_MainTex") : Vector2.zero;
+            Vector2[] uv = s.uv;
             Vector3 mean = Vector3.zero;   // (texture coordinates that cannot be read: the map's mean)
-            if (uv == null && map.px != null)
+            if (uv == null && s.px != null)
             {
-                foreach (Color32 c in map.px) mean += Light(c, g.col0);
-                mean /= map.px.Length;
+                foreach (Color32 c in s.px) mean += Light(c, s.glow);
+                mean /= s.px.Length;
             }
             var cells = new Dictionary<(long, int), int>();
             var weight = new List<float>();
             int start = into.Count;
+            float step = s.bar ? BarStep : StripStep, slice = s.bar ? BarSlice : StripSlice;
             for (int t = 0; t + 2 < s.corners.Length; t += 3)
             {
                 Vector3 facing = Vector3.Cross(s.corners[t + 1] - s.corners[t], s.corners[t + 2] - s.corners[t]);
                 float area = 0.5f * facing.magnitude;
                 if (area < 1e-7f) continue;
                 facing.Normalize();
-                int tag = Strips * (1 + Side(facing.x) + 3 * Side(facing.y) + 9 * Side(facing.z)) | s.group;
+                Vector3 about = s.bar ? Main(facing) : facing;
+                int tag = Strips * (1 + Side(about.x) + 3 * Side(about.y) + 9 * Side(about.z)) | s.group;
                 // a - b its longest side, c across from it, over the place f of the way along
                 int o = 0;
                 float longest = 0f;
@@ -292,25 +349,25 @@ namespace TraceSix.Source
                 int ia = t + o, ib = t + (o + 1) % 3, ic = t + (o + 2) % 3;
                 Vector3 a = s.corners[ia], b = s.corners[ib], c3 = s.corners[ic];
                 float f = Mathf.Clamp(Vector3.Dot(c3 - a, b - a) / (longest * longest), 0.001f, 0.999f);
-                int slices = Mathf.Clamp(Mathf.CeilToInt(longest / StripSlice), 1, 4000);
+                int slices = Mathf.Clamp(Mathf.CeilToInt(longest / slice), 1, 4000);
                 for (int k = 0; k < slices; k++)
                 {
                     float u = (k + 0.5f) / slices, wide = u < f ? u / f : (1f - u) / (1f - f);
                     // (the middle of the slice, as shares of the three corners)
                     float wc = 0.5f * wide, wa = 0.5f * (1f - u) + 0.5f * (u < f ? 1f - wide : 0f), wb = 0.5f * u + 0.5f * (u < f ? 0f : 1f - wide);
-                    Vector3 light = uv == null && map.px != null ? mean : Light(Color.white, g.col0);
-                    if (uv != null && map.px != null)
+                    Vector3 light = uv == null && s.px != null ? mean : Light(White, s.glow);
+                    if (uv != null && s.px != null)
                     {
-                        Vector2 m = Vector2.Scale(uv[s.verts[ia]] * wa + uv[s.verts[ib]] * wb + uv[s.verts[ic]] * wc, scale) + offset;
-                        light = Light(map.px[Mathf.Min((int)(Mathf.Repeat(m.y, 1f) * map.h), map.h - 1) * map.w + Mathf.Min((int)(Mathf.Repeat(m.x, 1f) * map.w), map.w - 1)], g.col0);
+                        Vector2 m = Vector2.Scale(uv[s.verts[ia]] * wa + uv[s.verts[ib]] * wb + uv[s.verts[ic]] * wc, s.scale) + s.offset;
+                        light = Light(s.px[Mathf.Min((int)(Mathf.Repeat(m.y, 1f) * s.h), s.h - 1) * s.w + Mathf.Min((int)(Mathf.Repeat(m.x, 1f) * s.w), s.w - 1)], s.glow);
                     }
                     float part = area * 2f * wide / slices;
                     Vector3 p = a * wa + b * wb + c3 * wc;
-                    var key = (Key(Down(p.x / StripStep), Down(p.y / StripStep), Down(p.z / StripStep)), tag);
+                    var key = (Key(Down(p.x / step), Down(p.y / step), Down(p.z / step)), tag);
                     if (!cells.TryGetValue(key, out int at))
                     {
                         cells[key] = at = into.Count;
-                        into.Add(new StripPoint { tag = tag });
+                        into.Add(new StripPoint { tag = tag, bar = s.bar });
                         weight.Add(0f);
                     }
                     StripPoint sp = into[at];
@@ -330,11 +387,20 @@ namespace TraceSix.Source
             }
         }
 
+        // The axis it faces most.
+        private static Vector3 Main(Vector3 v)
+        {
+            float x = Mathf.Abs(v.x), y = Mathf.Abs(v.y), z = Mathf.Abs(v.z);
+            return y >= x && y >= z ? new Vector3(0f, Mathf.Sign(v.y), 0f) : x >= z ? new Vector3(Mathf.Sign(v.x), 0f, 0f) : new Vector3(0f, 0f, Mathf.Sign(v.z));
+        }
+
         private static int Side(float v) => v > 0.38f ? 2 : v < -0.38f ? 0 : 1;
 
-        private static Vector3 Light(Color t, Vector4 glow)
+        private static readonly Color32 White = new Color32(255, 255, 255, 255);
+
+        private static Vector3 Light(Color32 t, Vector4 glow)
         {
-            var c = new Vector3(t.r * glow.x, t.g * glow.y, t.b * glow.z);
+            var c = new Vector3(t.r / 255f * glow.x, t.g / 255f * glow.y, t.b / 255f * glow.z);
             c *= Mathf.Min(1f, StripMost / Mathf.Max(c.x, Mathf.Max(c.y, Mathf.Max(c.z, 1e-6f))));
             return new Vector3(Mathf.Pow(c.x, 2.2f), Mathf.Pow(c.y, 2.2f), Mathf.Pow(c.z, 2.2f));
         }
@@ -482,11 +548,12 @@ namespace TraceSix.Source
             // the bulbs in the order of the large clusters
             lay.bulbFirst = new int[lay.big];
             lay.bulbCount = new int[lay.big];
-            foreach (int s in bulbIn) lay.bulbCount[parent[s]]++;
+            int near1 = 0;   // (the bars are in the clusters alone)
+            for (int i = 0; i < bulbs.Length; i++) if (!bulbs[i].bar) { lay.bulbCount[parent[bulbIn[i]]]++; near1++; }
             for (int i = 1; i < lay.big; i++) lay.bulbFirst[i] = lay.bulbFirst[i - 1] + lay.bulbCount[i - 1];
             next = (int[])lay.bulbFirst.Clone();
-            var sorted = new Bulb[bulbs.Length];
-            for (int i = 0; i < bulbs.Length; i++) sorted[next[parent[bulbIn[i]]]++] = bulbs[i];
+            var sorted = new Bulb[near1];
+            for (int i = 0; i < bulbs.Length; i++) if (!bulbs[i].bar) sorted[next[parent[bulbIn[i]]]++] = bulbs[i];
             bulbs = sorted;
             int block = Rows(bulbs.Length) * ListWidth;
             lay.bulbs = new Vector4[2 * block];
@@ -629,7 +696,12 @@ namespace TraceSix.Source
                 Task<Layout> job = _job;
                 _job = null;
                 if (job.IsFaulted) Plugin.MyLog.LogWarning("[TraceSix] String lights: their lists could not be made, they give no light: " + job.Exception.GetBaseException());
-                else Upload(job.Result);
+                else
+                {
+                    if (job.Result.strips != null) Plugin.LogDetail("[TraceSix] " + job.Result.strips);
+                    if (job.Result.failed != null) Plugin.MyLog.LogWarning("[TraceSix] " + job.Result.failed);
+                    if (job.Result.bulbs != null) Upload(job.Result);
+                }
             }
             if (_lay != null) Switches();
             bool on = _lay != null && (_bulbsOn || (_stripsOn && StripNear(cam.transform.position)));
@@ -689,10 +761,12 @@ namespace TraceSix.Source
             Graphics.ExecuteCommandBuffer(none);
             none.Release();
             _wallState = new byte[lay.big];
-            for (int i = 0; i < _wallState.Length; i++) _wallState[i] = Waiting;
+            for (int i = 0; i < _wallState.Length; i++) _wallState[i] = lay.bulbCount[i] > 0 ? Waiting : (byte)0;
             _nextWalls = _wallNext = _wallDone = 0;
             _wallQueue.Clear();
             _params = new Vector4(0f, Near, NearFade, rows);
+            System.Array.Copy(lay.cols, _cols, MostKinds);
+            System.Array.Copy(lay.colTag, _colTag, MostKinds);
             _clusters = new ComputeBuffer(lay.clusters.Length, 16);
             _clusters.Upload(lay.clusters);
             _picks = new ComputeBuffer(MostPicked, 4);

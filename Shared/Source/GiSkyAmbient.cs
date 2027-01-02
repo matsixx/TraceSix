@@ -70,6 +70,14 @@ namespace TraceSix.Source
         // A packed vector of the sky light TraceSix uses (index in ShIds' order); the game's global until the game's is seen.
         internal static Vector4 Packed(int index) => haveSky ? skyVectors[index] : Shader.GetGlobalVector(ShIds[index]);
 
+        // How bright the game's own sky light is on surfaces facing up (display numbers); 1 until it is seen.
+        internal static float GameUp()
+        {
+            if (!haveGame) return 1f;
+            Vector3 up = UpValue(gameVectors);
+            return Gamma(0.2126f * up.x + 0.7152f * up.y + 0.0722f * up.z);
+        }
+
         // The log's words for where the sky light comes from.
         internal static string Describe()
         {

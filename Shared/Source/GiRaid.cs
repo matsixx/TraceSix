@@ -31,7 +31,7 @@ namespace TraceSix.Source
         private int _leftAlone;   // the sky object of a raid on a map in "Maps Without Indirect Light": said once
         private Object _sky;   // the raid's sky object (FindSky): gone with its scenes = the raid is over
         private Camera _cam, _scopeCam;
-        private float _nextScopeFind;
+        private float _nextScopeFind, _nextCamFind;
         private readonly System.Diagnostics.Stopwatch _sw = new System.Diagnostics.Stopwatch();
 
         // The raid's camera: the game's 'FPS Camera'. Camera.main is that on the flat screen, but in VR (SPT-VR) the
@@ -47,14 +47,16 @@ namespace TraceSix.Source
 
         // The Lab and the Labyrinth lie in one interior volume each, which keeps the game's sky light out of the whole map. Behind
         // their walls and ceilings there is nothing, not even other rooms: a sky (and a sun) would light them through every gap.
+        // The hideout has neither.
         internal static bool NoSkyMap;
         private static bool IsNoSkyMap(string map) =>
-            GameValues.IsLab(map) || string.Equals(map, "labyrinth", System.StringComparison.OrdinalIgnoreCase);
+            GameValues.IsLab(map) || map == GiHideout.Map || string.Equals(map, "labyrinth", System.StringComparison.OrdinalIgnoreCase);
 
         private static Camera FindRaidCamera()
         {
             foreach (Camera c in Camera.allCameras)
                 if (c != null && GameValues.IsRaidCamera(c)) return c;
+            if (GiHideout.On) return null;   // (the menu is drawn instead)
             Camera m = Camera.main;
             return m != null && !m.Stereo() ? m : null;
         }
@@ -102,6 +104,7 @@ namespace TraceSix.Source
         {
             GiGpuTimer.Tick();
             GiStartup.Frame();
+            if (GiHideout.Back(_cam)) _cam = null;
             // The shaders made ready once, a few seconds after the game has started (the menu): see GiAssets.WarmUp.
             if (!_warmed && Time.unscaledTime > 5f && _raidSky == 0)
             {
@@ -123,7 +126,7 @@ namespace TraceSix.Source
             GiObjectLight.Tick();
             GiCloth.Tick();
             GiSunFlicker.Tick();
-            GiRt.Tick(this, _raidSky, _setUp && _pending == null && _lateSetUp == null);
+            GiRt.Tick(this, _raidSky, _setUp && _pending == null && _lateSetUp == null && !GiHideout.Away);
             GiLightPass.Tick();
             GiGlass.Tick();
             GiLens.Tick();
@@ -134,8 +137,19 @@ namespace TraceSix.Source
                 EndRaid();
                 return;
             }
+            if (GiHideout.Away)
+            {
+                // (what else is drawn with the same materials gets them as the game has them)
+                GiAreaFills.Tick();
+                GiLampFaces.Tick();
+                GiPaintedShadows.Tick();
+                GiGlow.Tick();
+                return;
+            }
             if (_cam == null)
             {
+                if (GiHideout.On && Time.unscaledTime < _nextCamFind) return;
+                _nextCamFind = Time.unscaledTime + 0.25f;
                 _cam = FindRaidCamera();
                 Cam = _cam;
                 if (_cam == null) return;
@@ -214,6 +228,14 @@ namespace TraceSix.Source
                     + ", see-through glass: " + (GiConfig.GlassSeeThrough.Value ? "on" : "off") + "): reading the map again" + (glass ? ", and building the ray-traced scene again" : "")
                     + ". The indirect light drops out for some seconds and comes back."));
             }
+            // (the light of before stays while the rooms are read, and then turns into the new one)
+            if (_setUp && GiConfig.Enabled.Value && _pending == null && _lateSetUp == null && GiHideout.Changed())
+            {
+                VoxelScene.Reset();
+                GiLamps.Reset();
+                GiRt.Rebuild();
+                _lateSetUp = StartCoroutine(SetUpLate("The hideout has changed: reading it again."));
+            }
             GiProbes.SetGrid(GiConfig.Reach.Value * 4, GiTest.Height8 ? 32 : GiConfig.Height.Value * 4);
             GiProbes.SetSlab(GiConfig.Layers.Value);
             if (GiConfig.UnderNow.Value)
@@ -232,6 +254,11 @@ namespace TraceSix.Source
             _sw.Restart();
             GiLampGroups.Tick();
             GiAreaFills.Tick();
+            GiLampFaces.Tick();
+            GiPaintedShadows.Tick();
+            GiGlow.Tick();
+            GiLamps.ShapeStep();
+            GiPanels.Tick();
             VoxelScene.Tick(_cam);
             GiLamps.Tick(_cam);
             GiProbes.Tick(_cam);
@@ -265,23 +292,27 @@ namespace TraceSix.Source
         // player camera before taking the list of meshes to voxelise.
         // Without end: a long loading screen (the map's sky loaded, the player's camera not yet) must not leave the whole raid
         // without the mod. After 5 min it looks every 5 s.
-        // The game world first, a static read: the sky search walks every object in the scene, and in the menu and
-        // the hideout - where this waits forever - it would run every 2 s, a small stutter each time.
+        // The game world first, a static read: the sky search walks every object in the scene, and in the menu - where this
+        // waits forever - it would run every 2 s, a small stutter each time.
         private IEnumerator WaitForRaid()
         {
             yield return new WaitForSeconds(5f);
             for (int i = 0; ; i++)
             {
-                Object sky = RaidReady() ? FindSky() : null;
+                Object sky = RaidReady() ? FindStage() : null;
                 if (sky != null && Camera.main != null)
                 {
                     if (sky.GetInstanceID() == _raidSky || sky.GetInstanceID() == _leftAlone) break;
-                    yield return new WaitForSeconds(6f);   // late-streaming map pieces
-                    if (sky == null || Camera.main == null || !RaidReady()) continue;
+                    bool hideout = GiHideout.Entered;
+                    if (!hideout) yield return new WaitForSeconds(6f);   // late-streaming map pieces
+                    else
+                        do yield return new WaitForSeconds(0.5f);
+                        while (!GiHideout.Still());
+                    if (hideout != GiHideout.Entered || sky == null || Camera.main == null || !RaidReady()) continue;
                     LogRaidStartTest("wait loop, about to read the map");
                     // A map the mod is told to keep off: nothing is set up, and the game lights it as it does
                     // without the mod.
-                    string map = MapId();
+                    string map = hideout ? GiHideout.Map : MapId();
                     if (LeftAlone(map))
                     {
                         _leftAlone = sky.GetInstanceID();
@@ -293,6 +324,8 @@ namespace TraceSix.Source
                     Plugin.MyLog.LogInfo("[TraceSix] Map '" + map + "'." + (NoSunMap ? " No ray-traced sun shadows on this map: the game's own stay." : ""));
                     _raidSky = sky.GetInstanceID();
                     _sky = sky;
+                    if (hideout) GiHideout.Begin();
+                    else GiHideout.End();
                     _cam = null;
                     _scopeCam = null;
                     _setUp = false;
@@ -309,7 +342,10 @@ namespace TraceSix.Source
                     else GiStartup.Begin(true);   // off: the raid start's frames only, the baseline for a hitch
                     break;
                 }
-                yield return new WaitForSeconds(i < 150 ? 2f : 5f);
+                SayMissing(sky);
+                float until = Time.time + (i < 150 ? 2f : 5f);
+                do yield return new WaitForSeconds(0.5f);
+                while (Time.time < until && !GiHideout.Entered);
             }
             _pending = null;
         }
@@ -321,10 +357,12 @@ namespace TraceSix.Source
         // whole map stays in memory in the menu, and beside the next map while that one loads.
         private void EndRaid()
         {
+            string what = GiHideout.On ? "The hideout is left" : "The raid is over";
             _raidSky = 0;
             _sky = null;
             _cam = null;
             Cam = null;
+            GiHideout.End();
             NoSunMap = false;
             NoSkyMap = false;
             _scopeCam = null;
@@ -339,13 +377,17 @@ namespace TraceSix.Source
             GiLamps.Reset();
             GiLampGroups.Reset();
             GiAreaFills.Reset();
+            GiLampFaces.Reset();
+            GiPaintedShadows.Reset();
+            GiGlow.Reset();
+            GiPanels.Reset();
             GiEmission.Reset();
             GiHeld.Reset();
             GiGlass.Restore(true);
             GiLens.Restore();
             GiGameGlassShading.Restore(true);
             GiRt.EndRaid();
-            Plugin.LogDetail("[TraceSix] The raid is over: the map's meshes, materials and lamps are let go of.");
+            Plugin.LogDetail("[TraceSix] " + what + ": the map's meshes, materials and lamps are let go of.");
             StartCoroutine(FreeUnused());
         }
 
@@ -364,6 +406,7 @@ namespace TraceSix.Source
         {
             _setUp = true;
             _sources = Sources;
+            GiHideout.Reading();
             GiStartup.Begin();
             var sw = System.Diagnostics.Stopwatch.StartNew();
             if (!GiAssets.Load()) yield break;
@@ -392,7 +435,14 @@ namespace TraceSix.Source
             GiLampGroups.Collect();  // what is switched on and off by the group
             GiAreaFills.Collect();
             GiEmission.Begin();      // the lights' places, for which glowing surfaces give light
+            GiLampFaces.Collect();
             GiStartup.Step("the lamps", sw);
+            yield return null;
+            sw.Restart();
+            GiPaintedShadows.Collect();
+            GiPanels.Collect();
+            GiLamps.ShapesBegin();
+            GiStartup.Step("the glowing panels", sw);
             yield return null;
             sw.Restart();
             GiGlass.Apply();         // before the meshes: the glass goes into the ray tracing see-through
@@ -431,7 +481,7 @@ namespace TraceSix.Source
                 string worldType = world != null ? world.Class() : "none";
                 string map = world != null ? world.LocationId ?? "" : "";
                 bool player = world != null && world.MainPlayer != null;
-                Object sky = FindSky();
+                Object sky = FindStage();
                 Camera mainCamera = Camera.main;
 
                 int meshes = GiUnity.FindInScenes<MeshRenderer>().Length;
@@ -470,9 +520,25 @@ namespace TraceSix.Source
             try
             {
                 EFT.GameWorld world = World();
-                return world != null && !(world is HideoutGameWorld) && !string.IsNullOrEmpty(world.LocationId) && world.MainPlayer != null;
+                return world != null && world.MainPlayer != null && (GiHideout.Entered || !string.IsNullOrEmpty(world.LocationId));
             }
             catch (System.Exception) { return false; }
+        }
+
+        // What the map stands and falls with: the sky's object (the hideout has none)
+        private static Object FindStage() => GiHideout.Entered ? GiHideout.Stage() : FindSky();
+
+        // Debug Log: there is a game world, and the map isn't read yet. What is missing, said when it changes.
+        private string _missing;
+        private void SayMissing(Object sky)
+        {
+            EFT.GameWorld world = GiConfig.DebugLog.Value ? World() : null;
+            if (world == null) return;
+            string missing = world.MainPlayer == null ? "the player" : !RaidReady() ? "the map's name" : sky == null ? (GiHideout.Entered ? "the hideout's rooms" : "the sky") : "the camera";
+            missing = world.Class() + ", waiting for " + missing;
+            if (missing == _missing) return;
+            _missing = missing;
+            Plugin.LogDetail("[TraceSix] Game world " + missing + ".");
         }
 
         // ... and if a map is read and holds almost no meshes all the same (still streaming in), it is read again a little

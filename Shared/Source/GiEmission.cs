@@ -23,7 +23,7 @@ namespace TraceSix.Source
     //    its alpha), taken where they stand unscrolled;
     //  - p0/Cutout/Bumped Diffuse Emissive: _EmissionMap x _EmissionColor x the same specular scale (its own defaults);
     //  - Standard: _EmissionMap x _EmissionColor, where _EMISSION is on.
-    // Decals have an _EmissionColor too: it darkens their ambient (their light-buffer output is exp(-x)), not a glow.
+    // Decals have an _EmissionColor too, a fixed brightness of their own that stands for no light (GiGlow).
     // The game draws in gamma space: these are its light buffer's own numbers, added to albedo x light as it adds them.
     //   Which surfaces. Not a lamp's own fixture: its LampController switches that glow with the lamp, and the lamp's light
     // is the light it gives. Nor one with one of the map's lamps within GlowGap of it: the lights that belong to a glowing
@@ -177,9 +177,12 @@ namespace TraceSix.Source
             return bits;
         }
 
-        // A long thin strip that glows - a line of light round a roof's edge: at least StripLong, and nearly all of its area in pieces
-        // under StripWide across. Rays and voxels meet one too seldom for a steady light: GiStrings lights the world from it.
-        public static float StripLong = 3f, StripWide = 0.06f, StripShare = 0.9f;
+        // A long thin strip that glows - a line of light round a roof's edge, a light bar hung from a ceiling: at least StripLong (m), and
+        // nearly all of its area in pieces under StripWide (m) across and StripThin times as long. Rays and voxels meet one too seldom for a
+        // steady light: GiStrings lights the world from it. Unlike one as long as LineLong and as thin as LineWide, the others (bars, of
+        // BarLeast m2 or more) light only what is further off.
+        public static float LineLong = 3f, LineWide = 0.06f, LineThin = 8f;
+        public static float StripLong = 1.5f, StripWide = 0.12f, StripThin = 4f, StripShare = 0.9f, BarLeast = 0.05f;
         private static bool IsStrip(MeshRenderer r, Mesh mesh, int i, Glow g, Material mat, Bounds b, Matrix4x4 l2w, bool full)
         {
             if (!full && _groupStrips.Contains(mat)) return true;
@@ -196,7 +199,7 @@ namespace TraceSix.Source
                 var w = new Vector3[n];
                 var verts = new int[n];
                 bool mirrored = l2w.determinant < 0f;
-                float thin = 0f, all = 0f;
+                float thin = 0f, line = 0f, all = 0f;
                 for (int c = 0; c < n; c++)
                 {
                     int from = mirrored && c % 3 > 0 ? c - c % 3 + 3 - c % 3 : c;   // (a mirrored one's triangles turned back round)
@@ -210,13 +213,16 @@ namespace TraceSix.Source
                     float longest = Mathf.Sqrt(Mathf.Max((w[c + 1] - w[c]).sqrMagnitude, Mathf.Max((w[c + 2] - w[c + 1]).sqrMagnitude, (w[c] - w[c + 2]).sqrMagnitude)));
                     float across = twice / Mathf.Max(longest, 1e-6f);
                     all += twice;
-                    if (across < StripWide && longest > 8f * across) thin += twice;
+                    if (across < StripWide && longest > StripThin * across) thin += twice;
+                    if (across < LineWide && longest > LineThin * across) line += twice;
                 }
                 if (all <= 0f || thin < StripShare * all) return false;
+                bool bar = Mathf.Max(s.x, Mathf.Max(s.y, s.z)) < LineLong || line < StripShare * all;
+                if (bar && all < 2f * BarLeast) return false;
                 if (full)
                 {
                     _groupStrips.Add(mat);
-                    GiStrings.Consider(mesh, mat, GiLampGroups.Of(r), w, verts, !r.enabled);
+                    GiStrings.Consider(mesh, mat, GiLampGroups.Of(r), w, verts, bar, !r.enabled);
                 }
                 return true;
             }

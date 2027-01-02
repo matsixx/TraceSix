@@ -65,7 +65,7 @@ namespace TraceSix.Source
 
         // While the rays shadow the lamps (their share laid into the lamps' light): the game's shadow maps of the lamps the
         // rays know (GiLamps) off, and its fill lights (...GI) dark - but for one that is all that is lit of its lamp, or whose
-        // lit lights fall well short of its reach (StandsIn, FillReach):
+        // lit lights fall well short of its reach (StandsIn, FillReach) or shine past what it lights (Spills):
         // the rays bounce the lamp's own light. A fill goes dark by a black cube cookie (zero light in the light pass and in
         // forward), not by switching it off: the game's lamp groups switch Lights on and off themselves, and its faders set
         // intensity. Taken over after a second of the share, given back half a second after it stops (and for SixBench's

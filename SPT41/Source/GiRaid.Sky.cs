@@ -14,16 +14,11 @@ namespace TraceSix.Source
     {
         // The game's sky object: TOD_Sky on the open maps, EFT.Weather.TODSkySimple on the ones without it (Factory,
         // the Lab). The simple one feeds the same ambient (AmbientLight.SetSH, every frame) and has a directional
-        // light of its own, so nothing else differs. It is taken only in a raid's game world, in case the hideout
-        // carries one.
+        // light of its own, so nothing else differs.
         private static Object FindSky()
         {
             Object sky = FindObjectOfType<TOD_Sky>();
-            if (sky != null) return sky;
-            sky = FindObjectOfType<EFT.Weather.TODSkySimple>();
-            if (sky == null) return null;
-            EFT.GameWorld world = World();
-            return world != null && !(world is HideoutGameWorld) ? sky : null;
+            return sky != null ? sky : FindObjectOfType<EFT.Weather.TODSkySimple>();
         }
 
         private static bool IsSimpleSky(Object sky) => sky is EFT.Weather.TODSkySimple;

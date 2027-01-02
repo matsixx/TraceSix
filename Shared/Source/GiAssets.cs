@@ -23,6 +23,9 @@ namespace TraceSix.Source
         public static Shader Glass;    // TraceSix's glass (GiGlass)
         public static Shader Lens;     // TraceSix's glass for the scopes' eyepieces (GiLens; null: an older bundle)
         public static Shader GameGlass;   // TraceSix's shader for the game's window glass (GiGameGlassShading; null: an older bundle)
+        public static Shader Panel, Tube;    // TraceSix's copies of the game's area and tube light shaders (GiPanels; null: an older bundle)
+        public static Shader Shape;          // the lamps lit by their own shape (GiPanels, GiLampShapes; null: an older bundle)
+        public static bool LightShapes;      // the copy of the light pass can leave those out (V4)
         public static Shader Voxelize, Debug, Probes, Light;   // Light: the copy of the game's light pass (GiLightPass)
         public static ComputeShader DynPack;   // the characters' skinned vertices into world space (GiRtDynamic; null: an older bundle)
         public static int DynPackKernel;
@@ -54,6 +57,9 @@ namespace TraceSix.Source
                 else if (s.FindPropertyIndex("_GISixGlassCanary") >= 0) Glass = s;
                 else if (s.FindPropertyIndex("_GISixLensCanary") >= 0) Lens = s;
                 else if (s.FindPropertyIndex("_GISixGameGlassCanary") >= 0) GameGlass = s;
+                else if (s.FindPropertyIndex("_GISixPanelCanary") >= 0) Panel = s;
+                else if (s.FindPropertyIndex("_GISixTubeCanary") >= 0) Tube = s;
+                else if (s.FindPropertyIndex("_GISixShapeCanary") >= 0) Shape = s;
             }
             // optional: an older bundle has none, and only Own Light Pass waits for it
             if (Light != null && (Light.FindPropertyIndex(GameValues.LightPassMark) < 0 || !Light.isSupported))
@@ -62,12 +68,20 @@ namespace TraceSix.Source
                 Light = null;
             }
             LightVis = Light != null && Light.FindPropertyIndex("_GISixLightV2") >= 0;
+            LightShapes = Light != null && Light.FindPropertyIndex("_GISixLightV4") >= 0;
             // (V7: the glass GiGlassCamera draws - its light at the pane's points, the stage switch)
             if (Glass != null && (Glass.FindPropertyIndex("_GISixGlassV7") < 0 || !Glass.isSupported))
             {
                 Plugin.MyLog.LogWarning("[TraceSix] The tracesix bundle's glass is " + (Glass.isSupported ? "older than this DLL" : "not supported on this GPU") + ": See-Through Glass Windows is off.");
                 Glass = null;
             }
+            if (Panel == null || !Panel.isSupported)
+            {
+                Plugin.MyLog.LogWarning("[TraceSix] The tracesix bundle's area light shader is " + (Panel == null ? "missing (the bundle is older than this DLL)" : "not supported on this GPU") + ": Ray-Traced Panel Shadows is off.");
+                Panel = null;
+            }
+            if (Tube != null && !Tube.isSupported) Tube = null;
+            if (Shape != null && !Shape.isSupported) Shape = null;
             if (Lens == null) GiLens.Unavailable("the shader bundle is older than this DLL.");
             else if (!Lens.isSupported) { GiLens.Unavailable("its shader is not supported on this GPU."); Lens = null; }
             if (GameGlass == null) GiGameGlassShading.Unavailable("the shader bundle is older than this DLL.");

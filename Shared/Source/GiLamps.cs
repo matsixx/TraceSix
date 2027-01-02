@@ -21,7 +21,7 @@ namespace TraceSix.Source
     // engine call, so every light's values are cached and a slice of the map's lights is re-read each frame
     // (FogSix's cost model: 6,862 lights on Streets). The picture does not wait on this: the light volumes take
     // far longer to settle anyway.
-    internal static class GiLamps
+    internal static partial class GiLamps
     {
         public const int Max = 64;                 // the lamps the traced lamp shadows know: the D3D12 side's list (kMaxLamps)
         private const int Slots = 128;             // the shader's arrays (LAMPS): those, then more that are bounced only
@@ -52,11 +52,14 @@ namespace TraceSix.Source
             public Quaternion turn;                // ..., which way the cube is turned
             public bool fill;                      // by its name the artists' stand-in for bounced light (IsFill)
             public Lamp[] mates;                   // a fill light's: the other lights of its lamp (same parent), the real ones
+            public bool spill;                     // a fill that lights what its lamp's beam leaves out (Spills)
             public bool own;                       // a lone fill that is a glowing surface's own light (GiEmission): lit and bounced like a lamp
             public bool cellsOn;                   // on or off as the light cells last learned it (Switched)
             public float flipAt;                   // when it was first seen the other way (0 = not)
             public string name;                    // (for the log: a destroyed Light has none to ask)
             public bool saidOff;                   // its LampController switched it off (Announced): off whatever the Light says
+            public Shape shape;                    // a spot's: the tube or flat panel it stands in (GiLampShapes), null = none
+            public Lamp host;                      // a point light's: the lamp lit by its shape that it only helps (Helpers), null = none
             public float hotUntil;                 // read every frame until then (Announced: it is fading in)
             public bool flickers;                  // its brightness changes from read to read: read every frame (Flickers)
             public float rawWas, readAt, steadyAt; // its brightness as last read, when, and when it last changed
@@ -89,9 +92,47 @@ namespace TraceSix.Source
         {
             if (k.own) return true;
             if (k.mates == null || k.mates.Length == 0) return false;
+            if (k.spill && GiLightPass.RaysOwnLamps) return true;
             float reach = GiLightPass.RaysOwnLamps ? k.range * FillReach : 0f;
             foreach (Lamp m in k.mates) if (m.on && !m.gone && m.range >= reach) return false;
             return true;
+        }
+
+        // A floodlight on the ground, a lamp aimed at a wall: the fill in front of it is the light it throws beside its beam, on the
+        // floor before it. It stays lit, shadowed and bounced like any lamp, where the beams of its lamp that would darken it reach
+        // less than SpillShare of what lies below it (a ceiling lamp's reach all of it).
+        public static float SpillShare = 0.5f;
+        private const int SpillPoints = 48;
+        private struct Beam { public Vector3 at, way; public float range, cos; }
+        private static readonly List<Beam> _spillBy = new List<Beam>();
+        private static bool Spills(Lamp k)
+        {
+            if (k.light == null || k.mates == null) return false;
+            float reach = k.light.range, half = 0.5f * reach;
+            _spillBy.Clear();
+            foreach (Lamp m in k.mates)
+            {
+                if (m.light == null || m.light.range < reach * FillReach) continue;
+                Transform s = m.light.transform;
+                _spillBy.Add(new Beam { at = s.position, way = s.forward, range = m.light.range, cos = m.spot ? Mathf.Cos(0.5f * m.light.spotAngle * Mathf.Deg2Rad) : -2f });
+            }
+            if (_spillBy.Count == 0) return false;
+            Vector3 at = k.light.transform.position;
+            int reached = 0;
+            for (int i = 0; i < SpillPoints; i++)
+            {
+                float down = 0.2f + 0.8f * (i + 0.5f) / SpillPoints, turn = i * 2.399963f, side = Mathf.Sqrt(1f - down * down);
+                Vector3 p = at + half * new Vector3(side * Mathf.Cos(turn), -down, side * Mathf.Sin(turn));
+                foreach (Beam b in _spillBy)
+                {
+                    Vector3 to = p - b.at;
+                    float far = to.magnitude;
+                    if (far > b.range || Vector3.Dot(to, b.way) < b.cos * far) continue;
+                    reached++;
+                    break;
+                }
+            }
+            return reached < SpillShare * SpillPoints;
         }
 
         // The game's lamps come in pairs or threes: the lamp's real light ('MainSpot', 'Cookie': a spot with a
@@ -445,6 +486,7 @@ namespace TraceSix.Source
             _collected = false;
             _cookieSlice.Clear();                            // the next map's cookies are other textures
             GiLampMasks.Reset();
+            ShapesReset();
             _cookiesFull = false;
             _cursor = _count = _more = _logged = _flashCount = _rtMoveShown = _rtMoveLogged = _wokeLogged = _flickLogged = _sightLogged = 0;
             _hot.Clear();
@@ -524,7 +566,7 @@ namespace TraceSix.Source
                 if (!byParent.TryGetValue(parent, out List<Lamp> g)) byParent[parent] = g = new List<Lamp>();
                 g.Add(k);
             }
-            int standIns = 0;
+            int standIns = 0, spills = 0;
             foreach (List<Lamp> g in byParent.Values)
                 foreach (Lamp k in g)
                 {
@@ -532,6 +574,7 @@ namespace TraceSix.Source
                     var m = new List<Lamp>();
                     foreach (Lamp o in g) if (o != k && !o.fill) m.Add(o);
                     k.mates = m.ToArray();
+                    if (Spills(k)) { k.spill = true; spills++; }
                     if (k.on && StandsIn(k)) standIns++;
                 }
             _collected = true;
@@ -543,7 +586,7 @@ namespace TraceSix.Source
                     + " m; intensity: median " + powers[on / 2].ToString("F2") + ", largest " + powers[on - 1].ToString("F2") + "." : "")
                 + " Of the lit ones " + spotCookies + " are spots shaped by a cookie (read), " + cubes + " point lights shaped by a cube cookie (read) and "
                 + fillsOn + " the game's own fill lights by name (...GI; " + fills + " in the map): " + (GiConfig.Fills.Value ? "bounced like any lamp (the setting)."
-                    : standIns + " of them bounced, being all that is lit of their lamp (its real light switched off by the game), the rest not.")
+                    : standIns + " of them bounced, being all that is lit of their lamp (its real light switched off by the game), the rest not; " + spills + " in the map light what their lamp's beam leaves out and stay lit with Ray-Traced Direct Lamp Shadows.")
                 + " The game works in " + QualitySettings.activeColorSpace + " colour space.");
             Plugin.LogDetail("[TraceSix] Lamps in a fixture: for " + _started + " spots the light starts ahead of the game's Light, clear of the lamp's own fixture, housing or glowing screen (at least " + StartStep + " m where the game's light casts no shadows, never more than 3 m or a third of its reach). "
                 + _buried + " lamps stand inside a wall, a ceiling or a prop of the map and shine from outside it.");
@@ -600,6 +643,7 @@ namespace TraceSix.Source
             if (first) k.start = StartOf(k);
             k.cookie = l.cookie as Texture2D;
             k.cosHalf = Mathf.Cos(Mathf.Clamp(l.spotAngle, 1f, 170f) * 0.5f * Mathf.Deg2Rad);
+            Shaped(k);
         }
 
         // A flickering lamp: its LampController sets its brightness every frame (VisualUpdate ->
@@ -1071,6 +1115,7 @@ namespace TraceSix.Source
                 if (k.moves) { moving++; continue; }
                 if (k.mask != null && (!k.mask.ready || k.mask.Dark)) continue;
                 if (k.fill && (!GiConfig.Fills.Value || GiLightPass.RaysOwnLamps) && !StandsIn(k)) continue;   // the artists' stand-in for bounce: not bounced again (StandsIn)
+                if (Helps(k)) continue;
                 lit++;
                 float key = Weight(k, cp);
                 if (n == MaxBest)

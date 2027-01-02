@@ -27,6 +27,7 @@
     <Reference Include="$(InteropFolder)\CoreServices.dll" Private="false" />
     <Reference Include="$(InteropFolder)\Comfort.dll" Private="false" />
     <Reference Include="$(InteropFolder)\Comfort.Unity.dll" Private="false" />
+    <Reference Include="$(InteropFolder)\Sirenix.Serialization.dll" Private="false" />
     <Reference Include="$(InteropFolder)\UnityEngine.dll" Private="false" />
     <Reference Include="$(InteropFolder)\UnityEngine.CoreModule.dll" Private="false" />
     <Reference Include="$(InteropFolder)\UnityEngine.AssetBundleModule.dll" Private="false" />
