@@ -1048,20 +1048,24 @@ static void BuildScene()
             const MeshDesc& md = meshes[s.mesh];
             float* p = posOut + (vBase[s.mesh] - vFirst) * 3;
             const BYTE* v = base + s.vOff + md.posOffset;
+            // (checked before it is written: reading from an upload buffer costs 0.1 us a number, seconds for a map)
+            float at[3], last[3] = { 0.0f, 0.0f, 0.0f };
             for (int i = 0; i < md.vertexCount; i++, v += md.stride, p += 3)
             {
-                if (md.posFormat == 0) memcpy(p, v, 12);
+                if (md.posFormat == 0) memcpy(at, v, 12);
                 else
                 {
                     UINT16 hv[3];
                     memcpy(hv, v, 6);
-                    p[0] = Half(hv[0]); p[1] = Half(hv[1]); p[2] = Half(hv[2]);
+                    at[0] = Half(hv[0]); at[1] = Half(hv[1]); at[2] = Half(hv[2]);
                 }
-                if (!Finite(p[0]) || !Finite(p[1]) || !Finite(p[2]))   // (onto the corner before it: its triangles come to nothing or stay near)
+                if (!Finite(at[0]) || !Finite(at[1]) || !Finite(at[2]))   // (onto the corner before it: its triangles come to nothing or stay near)
                 {
-                    if (i > 0) memcpy(p, p - 3, 12); else p[0] = p[1] = p[2] = 0.0f;
+                    memcpy(at, last, 12);
                     gCornersMended++;
                 }
+                memcpy(p, at, 12);
+                memcpy(last, at, 12);
             }
             // texture coordinates (0, 0 without them)
             float* u = uvOut + (uBase[s.mesh] - uFirst) * 2;   // (only meshes that need them)
